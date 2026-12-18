@@ -1,0 +1,2339 @@
+#!/usr/bin/env bash
+# re-tools-wrapper: re-emu - run one firmware binary under qemu-user
+#
+#   re-emu [options] <rootfs> <binary> [args...]
+#
+#   <rootfs>   the extracted root filesystem (squashfs-root, rootfs, ...)
+#   <binary>   the program, as a path inside it (/usr/sbin/httpd) or on disk
+#              (squashfs-root/usr/sbin/httpd)
+#
+#   -g PORT          wait for a debugger on 127.0.0.1:PORT; re-emu prints the
+#                    gdb command to connect (re-attach, if you have it)
+#   -n FILE          your NVRAM values, one key=value per line, overriding the
+#                    firmware's defaults (default: <rootfs>.nvram.ini next to
+#                    the rootfs, e.g. squashfs-root.nvram.ini)
+#   --expose         let the program's network services listen on your
+#                    network, not just on this machine (see below)
+#   --port-shift N   how far ports below 1024 move (default 8000: 80 -> 8080)
+#   --no-preload     run the program bare: no NVRAM answers, no bind changes
+#   --no-contain     use plain qemu -L (see "Contained" below)
+#   -s, --strace     print every system call (qemu -strace)
+#   -E VAR=VALUE     set an environment variable for the program (repeatable)
+#   -C DIR           working directory inside the firmware (default /); web
+#                    servers that open pages by relative path need their web
+#                    root, e.g. -C /www
+#   --cpu MODEL      QEMU CPU model, for ISA variants (qemu-mipsel -cpu help)
+#   --host-net       share this machine's network instead of giving the
+#                    firmware its own (then only the preload library keeps
+#                    its services on loopback, and only if it loads)
+#   --fuzz -i SEEDS -o FINDINGS
+#                    fuzz the program with AFL++ (QEMU mode), contained the
+#                    same way; "@@" in its arguments is the input file,
+#                    otherwise it's stdin. Needs re-emu --build-afl once
+#   --fuzz-net udp:PORT|tcp:PORT
+#                    for a daemon: each input reaches it as one UDP datagram
+#                    or TCP connection on that port, and the run ends once it
+#                    goes idle (needs re-emu's library in the firmware)
+#   --afl ARG        pass ARG to afl-fuzz (repeatable): --afl -t --afl 5000
+#   --flash FILE     serve a flash chip to firmware that reads its own flash
+#                    (Realtek-based TP-Link: /dev/flash_chrdev). FILE is the
+#                    firmware's (decrypted) TP-Link upgrade file, from which
+#                    re-emu lays out a factory-fresh flash, or a raw chip dump
+#                    (flash-dump). Kept in .re-emu/flash.bin; writes persist
+#   --flash-dev PATH the flash device the firmware opens (/dev/flash_chrdev)
+#   --flash-model M  which supported model the made-up flash says it is (its
+#                    product-info), e.g. "AX18"; default the first listed
+#   --fix-unaligned  32-bit MIPS: do what the router's kernel does when code
+#                    loads or stores at a misaligned address (finish it a
+#                    byte at a time) instead of dying of SIGBUS. re-emu's
+#                    library does it, so it covers every program the
+#                    firmware starts too, and needs no gdb. Only where the
+#                    library can't be in the program (static, --no-preload)
+#                    does gdb-multiarch do it, for that program alone
+#   --follow-fork[=child|parent]
+#                    with -g: the gdb command re-emu prints follows forks,
+#                    into the child by default, so a server that forks per
+#                    request (or a daemon that forks twice) stops where the
+#                    state is. QEMU's gdb stub reports fork and vfork to gdb,
+#                    which then debugs that one process; the other runs on
+#                    undebugged. A program the followed child execs runs
+#                    without gdb: --gdb-exec is for that
+#   --gdb-exec NAME  with -g PORT: not this program but the first one called
+#                    NAME (or at that path) that the firmware starts later
+#                    waits for gdb, from its first instruction: a web
+#                    server's CGI, a helper a daemon runs. re-emu says when
+#   --no-aslr        the same addresses every run (setarch -R), for this
+#                    program and all it starts; 32-bit firmware already has
+#                    them, as QEMU lays out its memory itself
+#   --lan IFACE=ADDRESS/BITS[@MAC]
+#                    the router's LAN interface in its network (repeatable).
+#                    Default: worked out from /etc/config/network or NVRAM
+#                    (e.g. br-lan=192.168.0.1/24), so programs that look up
+#                    br-lan or bind 192.168.0.1 find them
+#   --no-lan         only loopback in its network
+#   --client IP[@MAC]
+#                    a host on the router's LAN (repeatable): in its ARP
+#                    table (/proc/net/arp, netlink), and the one requests
+#                    relayed to its LAN-facing services come from, instead
+#                    of 127.0.0.1. Web interfaces look up the requester's
+#                    MAC and fail closed without it. Default: one, at .100
+#                    of the LAN (192.168.0.100); --no-client for none
+#   --proc /proc/PATH=FILE
+#                    the firmware reads FILE as that /proc node (repeatable):
+#                    a vendor driver's node this machine can't have. Through
+#                    re-emu's library (open, fopen, access), so not for
+#                    statically linked programs
+#   --proc-overlay DIR  the same for every file in DIR (DIR/net/arp is
+#                    /proc/net/arp); other nodes stay this machine's
+#   --show-exec      print every program the firmware starts, as it starts
+#                    (always logged in .re-emu/exec.log)
+#   --no-inject      no command injection check (see below)
+#   --env-file FILE  environment for the program from FILE, VAR=VALUE a line
+#                    (# comments; the value is the rest of the line, no
+#                    quoting), before -E, which wins. For a CGI: the dozen
+#                    variables a web server sets, in one file per request
+#   --loaded         at the end, list every ELF object the run's programs
+#                    had code mapped from (libraries, and modules they
+#                    dlopen()ed), and which programs: what a request
+#                    actually went through (see below)
+#   --malloc-guard[=SPEC]
+#                    every malloc'd block flush against a page it can't
+#                    touch, so a heap overflow faults at the write that
+#                    makes it, whatever the heap looks like, and a freed
+#                    block faults if used (see "Memory errors" below). SPEC,
+#                    comma-separated: underflow (that page before each block
+#                    instead), quarantine:N (how many freed blocks stay
+#                    untouchable; default 256), history:N (allocations the
+#                    crash report lists; default 32), align:N (see below)
+#   --no-crash-report  no crash report (below)
+#   --fresh-tmp      this run starts with an empty /tmp of its own instead of
+#                    the one kept between runs (see "Contained" below)
+#   --fresh-var      the same for /var
+#   --no-diff        don't list the files the run changed (see below)
+#   --snapshot NAME  when the run ends, keep its /tmp, /var and /etc/config
+#                    as they are (files, not running daemons) in
+#                    .re-emu/snapshots/NAME: re-emu --boot --snapshot NAME
+#                    makes a booted baseline
+#   --from-snapshot NAME
+#                    start the run from a fresh copy of that baseline, so
+#                    every run starts the same (the rootfs's own /etc/config
+#                    is left alone: the copy is mounted over it)
+#   --boot           start the whole firmware, as the device does at power-on,
+#                    instead of one program: re-emu <options> --boot <rootfs>.
+#                    Runs its init scripts (OpenWrt-style /etc/rc.d/S*, else
+#                    rcS, else /etc/inittab's sysinit) with its own shell;
+#                    the daemons they start keep running
+#   --boot-skip NAME an init script to leave out (repeatable), e.g. wireless
+#   --boot-timeout S how long each init script may take (default 15 seconds;
+#                    one still busy is stopped, its daemons kept)
+#   --no-conf        ignore <rootfs>.re-emu.conf (see below)
+#
+#   re-emu --ps <rootfs>     programs from this rootfs still running (daemons
+#                            fork into the background, as on the real device)
+#   re-emu --stop <rootfs>   stop them
+#   re-emu --snapshots <rootfs>       the snapshots kept for it
+#   re-emu --drop-snapshot NAME <rootfs>
+#   re-emu --exec-log <rootfs>        .re-emu/exec.jsonl, readable (below)
+#   re-emu --watch <rootfs>  print each program the firmware starts from now on
+#                            (for daemons already running), injections marked
+#   re-emu --nvram-defaults <rootfs>
+#                            work out the firmware's NVRAM defaults again, also
+#                            searching it for files holding the keys asked for
+#   re-emu --build-afl CPU...
+#                            build AFL++ and its QEMU for those CPUs (mips,
+#                            mipsel, arm ...) into ~/.re-tools/afl, for --fuzz
+#   re-emu --fix-perms <rootfs>
+#                            make its programs executable again, when the
+#                            extraction lost file permissions (QEMU refuses
+#                            to run them, silently)
+#
+# It reads the binary's ELF header to pick the QEMU for its CPU and byte
+# order, and roots the program in <rootfs> so it finds its own libraries. For
+# dynamically linked programs it preloads a small library built for that CPU
+# (re-emu-preload.c) that:
+#   - answers NVRAM calls, for router programs that read their settings that
+#     way: from the firmware's own defaults (compiled-in tables and default
+#     files, worked out by re-emu-nvram.py), overridden by your values in
+#     <rootfs>.nvram.ini. Keys asked for but in neither are listed at exit.
+#   - fixes binds the firmware's network can't take. Contained, the firmware
+#     has a network of its own (loopback and the router's LAN interface), so
+#     a bind keeps the address the program asked for, and relays offer its
+#     ports on this machine's 127.0.0.1 only (below 1024, 8000 higher). Only
+#     an address that network lacks is sent to 127.0.0.1 / ::1, and each such
+#     change is printed. With --host-net (or --no-contain) the firmware
+#     shares this machine's network: then every bind goes to loopback, ports
+#     below 1024 move up by 8000, and that is all that keeps its services
+#     off your network. Statically linked programs can't be changed this
+#     way: re-emu warns.
+#
+# Contained: QEMU's -L only redirects the program's own file opens. A program
+# it starts - system("/bin/sh -c ..."), a backdoor running /bin/busybox, a
+# command injection - is looked up on THIS machine, and your own /bin/sh
+# runs. So re-emu runs the program in a private user namespace with <rootfs>
+# as its / (no sudo needed), where every path stays inside the firmware and
+# the firmware sees itself as root. Programs it starts run through the
+# kernel's QEMU handler (Ubuntu's qemu-user-binfmt; Kali's qemu-user-static).
+# When that isn't available re-emu says why and falls back to -L.
+# This keeps a program's ordinary behaviour inside the firmware. It is not a
+# sandbox for firmware that sets out to leave: it is root of its own
+# namespace and shares this machine's process list, so code that means to
+# can reach your files with your permissions. Untrusted images: in a VM.
+#
+# Contained runs also get a writable /tmp and /var that last between runs
+# (kept in <rootfs>/.re-emu/), with var/run, var/log ... made for you:
+# routers mount those at boot, so they're empty in an extracted image.
+# Lasting is deliberate (one run can leave a file for the next), but a
+# program that caches an answer in /tmp then answers every later run from
+# that cache, and an A/B test on it tests nothing. --fresh-tmp gives a run
+# an empty /tmp of its own (seeded as above; programs already running keep
+# theirs), --fresh-var the same for /var; the last one stays in
+# .re-emu/fresh/ until the next run. And at exit re-emu lists what the run
+# created, changed or deleted in /tmp, /var and /etc/config, and in any
+# other folder of the rootfs it wrote in, so a cache file shows up the run
+# it appears (--no-diff: not).
+#
+# Saved settings: <rootfs>.re-emu.conf next to the rootfs (where its
+# nvram.ini goes) holds options for every run on it, one per line as on the
+# command line (# starts a comment; file names are relative to it), e.g.
+#     --flash fw-decrypted.bin
+#     --flash-model AX18
+# Options on the command line come after them, so they win.
+#
+# Programs it starts: each loads re-emu's library, which logs its command
+# line to .re-emu/exec.log (pid, parent, arguments). A parent of 1 means it
+# was detached by a double fork: an injected command run that way
+# outlives the request.
+# Each is also a line of .re-emu/exec.jsonl, with argv as a list, its
+# folder, uid and a monotonic time, so an argument holding a space or a ;
+# is unambiguous: re-emu --exec-log <rootfs> shows it readably.
+# Typing the word reemuinj into the firmware's input (a web form, a packet)
+# tests for command injection: if the firmware runs it as a command (after
+# ; | & ` or $( in a shell command), re-emu says COMMAND INJECTION and marks
+# the line "!!". --fuzz gives AFL++ such tokens and saves inputs that do it
+# as crashes.
+# The check has a limit: it sees the word become a command, not your data
+# arriving as an argument of a command the firmware meant to run (an
+# option it passes on, a file name a tool reads, a value a script
+# interprets), which is where a whole family of quoting bugs lives. Lines
+# marked "!" (the word reached an argument) are where to look for those,
+# by reading the code.
+#
+# --loaded lists, at the end, every ELF object a program of the run had
+# code mapped from, from its /proc/self/maps and the loader's own list of
+# modules: point it at one request and a module every request passes
+# through shows up, though nothing else would have said it was on the
+# path. Mapped, not necessarily executed (counting that would need QEMU's
+# help). Missed: a program that ends with _exit(), and, where re-emu's
+# library stands in for libc (loaders that ignore LD_PRELOAD), a module
+# loaded and closed again with no open, fopen or time call in between.
+#
+# Memory errors: a program that dies of a signal (SIGSEGV, SIGBUS, SIGILL,
+# SIGFPE, SIGABRT) first prints a crash report, also kept in .re-emu/crash/:
+# the faulting address and what it falls in, the faulting PC as
+# module+offset (the address to open in Ghidra), the registers and a
+# backtrace (best effort; on MIPS worked out from function prologues). Then
+# it dies of that signal as it would have. Whether a heap overflow crashes
+# at all depends on what happens to lie after the block, so a length that
+# doesn't crash isn't one that's safe; with --malloc-guard every overflow
+# faults at the first byte too far, and the report says how many bytes past
+# which allocation, made where, with the last allocations and frees. To
+# keep the end of every block exact, a block is only as aligned as its size
+# needs (malloc(13) isn't 8-aligned). On 32-bit MIPS, accesses this leaves
+# misaligned are finished a byte at a time, as the device's kernel would;
+# elsewhere code that misaligns that way gets SIGBUS, and align:8 trades
+# exactness for alignment. Statically linked programs carry their own
+# malloc, which --malloc-guard can't replace.
+#
+# re-emu writes into <rootfs>/.re-emu/ and nothing else in the rootfs.
+set -euo pipefail
+
+RE_ROOT="${RE_ROOT:-$HOME/.re-tools}"
+SHIM_SRC="$RE_ROOT/re-emu/re-emu-preload.c"
+NVHELPER="$RE_ROOT/re-emu/re-emu-nvram.py"
+UNALIGNED="$RE_ROOT/re-emu/re-emu-unaligned.py"
+NETHELPER="$RE_ROOT/re-emu/re-emu-net.py"
+FLASHHELPER="$RE_ROOT/re-emu/re-emu-flash.py"
+AFLBUILD="$RE_ROOT/re-emu/re-emu-afl-build.sh"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/re-emu"
+
+die()  { printf 're-emu: %s\n' "$*" >&2; exit 1; }
+info() { printf '[re-emu] %s\n' "$*" >&2; }
+# A rootfs is a folder of firmware, never this machine's own /: every process
+# here has / as its root, so --stop would take them all for the firmware's.
+not_slash() { [[ "$1" != / ]] || die "/ is this machine, not a firmware's root filesystem"; }
+usage() { awk 'NR >= 3 && /^#/ { sub(/^# ?/, ""); print; next } NR >= 3 { exit }' "$0"; exit "${1:-0}"; }
+
+# Is PID one of re-emu's network relays (re-emu-net.py) for this state
+# folder? Pid files are copied along with a rootfs, so naming a live relay
+# isn't enough: it has to be this rootfs's.
+relay_of() {
+    local pid="$1" state="$2"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 're-emu-net\.py$' || return 1
+    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qxF -- "$state"
+}
+
+# tidy_rootfs ROOT: run only while nothing from ROOT is running (then no
+# firmware can swap a file for a link mid-way).
+#   - Firmware creates files with whatever mode it passes, and some pass
+#     garbage (TP-Link's nvrammanager -r makes ---------x files), which
+#     cp, rsync and tar then can't read. Under .re-emu: owner read/write
+#     (and execute for folders), no setuid, setgid or sticky bits. In the
+#     rest of the rootfs only what copying and deleting need is added: owner
+#     read on files, owner read/write/execute on folders; the image's own
+#     modes are otherwise left alone.
+#   - re-emu's leftovers from runs that ended: load markers, relay sockets
+#     and pid files of relays that are gone (or belong to another copy of
+#     this rootfs), and dead Unix sockets in its /tmp and /var.
+tidy_rootfs() {
+    python3 -I - "$1" "${2:-}" <<'PY'
+import os, stat, sys
+root = sys.argv[1]
+state = os.path.join(root, ".re-emu")
+fixed = removed = 0
+
+def ours_relay(pid_file):
+    try:
+        pid = int(open(pid_file).read().split()[0])
+        args = open("/proc/%d/cmdline" % pid, "rb").read().split(b"\0")
+    except (OSError, ValueError, IndexError):
+        return False
+    return any(a.endswith(b"re-emu-net.py") for a in args) and state.encode() in args
+
+def walk(top, inside):
+    global fixed, removed
+    stack = [top]
+    while stack:
+        d = stack.pop()
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            m = stat.S_IMODE(st.st_mode)
+            if stat.S_ISDIR(st.st_mode):
+                want = (m | 0o700) & ~0o7000 if inside else m | 0o700
+            elif stat.S_ISREG(st.st_mode):
+                want = (m | 0o600) & ~0o7000 if inside else m | 0o400
+            elif stat.S_ISSOCK(st.st_mode) and inside and d != os.path.join(state, "sock"):
+                os.unlink(p)                # nothing can be listening: nothing runs
+                removed += 1
+                continue
+            else:
+                continue
+            if want != m:
+                os.chmod(p, want)
+                fixed += 1
+            if stat.S_ISDIR(st.st_mode) and not (not inside and p == state):
+                stack.append(p)
+
+if os.path.isdir(state) and not os.path.islink(state):
+    walk(state, True)
+    sock = os.path.join(state, "sock")
+    if os.path.isdir(sock) and not os.path.islink(sock):
+        inner_alive = ours_relay(os.path.join(sock, "net.pid"))
+        for n in os.listdir(sock):
+            p = os.path.join(sock, n)
+            stale = (n.startswith("loaded.") or n == "ports.tmp" or (sys.argv[2] == "debug-cleanup" and n in ("gdb.sock", "unaligned.sock", "gdb.connected",
+                                                         "gdb-relay.pid", "gdb-exec.sock", "gdb-exec.claim"))
+                     or (not inner_alive and (n.startswith(("tcp-", "udp-")) or n in ("ports", "net.pid")))
+                     or (n == "outer.pid" and not ours_relay(p)))
+            if stale and not os.path.isdir(p):
+                os.unlink(p)
+                removed += 1
+walk(root, False)
+print(fixed, removed)
+PY
+}
+
+# Processes running from a rootfs: contained ones have it as their root;
+# -L ones have it on their QEMU command line.
+procs_of() {
+    local root="$1" p r
+    for p in /proc/[0-9]*; do
+        [[ "${p#/proc/}" == "$$" ]] && continue
+        r="$(readlink "$p/root" 2>/dev/null)" || continue
+        # Contained: the rootfs is its root. -L: QEMU with "-L <rootfs>" (only
+        # that pair: a script or editor that merely names the rootfs isn't ours).
+        if [[ "$r" == "$root" ]] || tr '\0' '\n' <"$p/cmdline" 2>/dev/null \
+                | grep -A1 -x -- '-L' | grep -qxF -- "$root"; then
+            printf '%s %s\n' "${p#/proc/}" "$(tr '\0' ' ' <"$p/cmdline" | sed -E 's/^.* -0 [^ ]+ //; s/ +$//' | cut -c1-100)"
+        fi
+    done
+}
+# Works out the firmware's NVRAM defaults into <state>/nvram.defaults.
+nvram_defaults() {
+    local root="$1" state="$2" summary
+    mkdir -p "$state"
+    if [[ ! -r "$NVHELPER" ]]; then
+        info "$NVHELPER missing (re-run install-re-tools.sh): no firmware defaults"
+        return 1
+    fi
+    if python3 -I "$NVHELPER" defaults "$root" --asked "$state/nvram.asked" \
+            >"$state/nvram.defaults.tmp" 2>"$state/nvram.defaults.log"; then
+        mv "$state/nvram.defaults.tmp" "$state/nvram.defaults"
+        summary="$(tail -n 1 "$state/nvram.defaults.log")"
+        info "NVRAM defaults from the firmware: ${summary%%:*}"
+        if [[ "$summary" == *:* ]]; then
+            tr ';' '\n' <<<"${summary#*: }" | sed 's/^ */    /' >&2
+        fi
+    else
+        rm -f "$state/nvram.defaults.tmp"
+        info "couldn't work out the firmware's NVRAM defaults: $(tail -n 1 "$state/nvram.defaults.log")"
+        return 1
+    fi
+}
+if [[ "${1:-}" == --nvram-defaults ]]; then
+    [[ -n "${2:-}" ]] || die "--nvram-defaults needs the rootfs"
+    root="$(realpath -e "$2" 2>/dev/null)" || die "no such rootfs: $2"; not_slash "$root"
+    [[ -s "$root/.re-emu/nvram.asked" ]] \
+        && info "searching for files holding the $(wc -l <"$root/.re-emu/nvram.asked") key(s) it has asked for so far"
+    nvram_defaults "$root" "$root/.re-emu" || exit 1
+    info "written to $2/.re-emu/nvram.defaults; your own values still override them"
+    exit 0
+fi
+if [[ "${1:-}" == --build-afl ]]; then
+    shift
+    [[ -r "$AFLBUILD" ]] || die "missing $AFLBUILD: run the re-emu installer again"
+    exec bash "$AFLBUILD" "$@"
+fi
+
+if [[ "${1:-}" == --fix-perms ]]; then
+    [[ -n "${2:-}" ]] || die "--fix-perms needs the rootfs"
+    root="$(realpath -e "$2" 2>/dev/null)" || die "no such rootfs: $2"; not_slash "$root"
+    if [[ -z "$(procs_of "$root")" ]]; then
+        read -r nf nr < <(tidy_rootfs "$root" debug-cleanup 2>/dev/null) || true
+        info "made ${nf:-0} file(s) readable again (modes the firmware left unreadable)"
+    else
+        info "programs from $2 are still running: re-emu --stop it first to tidy file modes too"
+    fi
+    # Only programs: ELF files and #! scripts. Data files stay as they are.
+    n="$(python3 -I - "$root" <<'PY'
+import os, stat, sys
+root, n = sys.argv[1], 0
+for d, dirs, files in os.walk(root):
+    if d == root and ".re-emu" in dirs:
+        dirs.remove(".re-emu")
+    for f in files:
+        p = os.path.join(d, f)
+        try:
+            st = os.lstat(p)
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & stat.S_IXUSR:
+                continue
+            with open(p, "rb") as fh:
+                head = fh.read(4)
+            if head == b"\x7fELF" or head[:2] == b"#!":
+                os.chmod(p, st.st_mode | 0o111)
+                n += 1
+        except OSError:
+            pass
+print(n)
+PY
+)"
+    info "made $n program(s) in $2 executable"
+    exit 0
+fi
+# Snapshots (--snapshot, --from-snapshot): list, and drop one.
+if [[ "${1:-}" == --snapshots || "${1:-}" == --drop-snapshot ]]; then
+    if [[ "$1" == --snapshots ]]; then
+        [[ -n "${2:-}" ]] || die "--snapshots needs the rootfs"
+        root="$(realpath -e "$2" 2>/dev/null)" || die "no such rootfs: $2"; not_slash "$root"
+        d="$root/.re-emu/snapshots"
+        found=0
+        for s in "$d"/*/; do
+            [[ -d "$s" && ! -L "${s%/}" ]] || continue
+            found=1
+            printf '%-20s %s  %s files\n' "$(basename "$s")" "$(date -r "$s" '+%Y-%m-%d %H:%M')" "$(find "$s" -type f | wc -l)"
+        done
+        [[ $found -eq 1 ]] || info "no snapshots of $2 (make one: re-emu --boot --snapshot NAME $2)"
+    else
+        [[ -n "${2:-}" && -n "${3:-}" ]] || die "--drop-snapshot needs the name, then the rootfs"
+        [[ "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$ ]] || die "no snapshot called $2"
+        root="$(realpath -e "$3" 2>/dev/null)" || die "no such rootfs: $3"; not_slash "$root"
+        s="$root/.re-emu/snapshots/$2"
+        [[ -d "$s" && ! -L "$s" ]] || die "no snapshot called $2 in $3"
+        rm -rf "$s" && info "dropped snapshot $2"
+    fi
+    exit 0
+fi
+# --exec-log: exec.jsonl, readable: time, pid <- parent, uid, folder, argv
+# (shell-quoted, so an argument with a space or ; shows as one).
+if [[ "${1:-}" == --exec-log ]]; then
+    [[ -n "${2:-}" ]] || die "--exec-log needs the rootfs"
+    root="$(realpath -e "$2" 2>/dev/null)" || die "no such rootfs: $2"; not_slash "$root"
+    js="$root/.re-emu/exec.jsonl"
+    [[ -f "$js" && ! -L "$js" ]] || die "no $2/.re-emu/exec.jsonl yet: run something from it first"
+    exec python3 -I - "$js" <<'PY'
+import json, shlex, sys
+t0 = None
+for line in open(sys.argv[1], encoding="latin-1"):
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    t0 = r["t"] if t0 is None else t0
+    mark = {"command": "!! ", "argument": "!  "}.get(r.get("inject"), "   ")
+    print("%s+%9.3fs %6d <- %-6d uid %-3d %-12s %s" % (mark, r["t"] - t0, r["pid"], r["ppid"], r["uid"],
+          r["cwd"], " ".join(shlex.quote(a) for a in r["argv"])))
+PY
+fi
+# --watch: follow what the firmware starts, for daemons already running
+# (a run that forks into the background returns before they do anything).
+if [[ "${1:-}" == --watch ]]; then
+    [[ -n "${2:-}" ]] || die "--watch needs the rootfs"
+    root="$(realpath -e "$2" 2>/dev/null)" || die "no such rootfs: $2"; not_slash "$root"
+    log="$root/.re-emu/exec.log"
+    [[ -f "$log" && ! -L "$log" ]] || die "no $2/.re-emu/exec.log yet: run something from it first"
+    info "programs the firmware starts from now on (Ctrl-C to stop); !! = command injection"
+    tail -n 0 -F "$log" 2>/dev/null | while IFS= read -r l; do
+        if [[ "$l" == '!! '* ]]; then info "COMMAND INJECTION: ${l#!! }"; else info "exec: ${l#!  }"; fi
+    done
+    exit 0
+fi
+if [[ "${1:-}" == --ps || "${1:-}" == --stop ]]; then
+    [[ -n "${2:-}" ]] || die "$1 needs the rootfs"
+    root="$(realpath -e "$2" 2>/dev/null)" || die "no such rootfs: $2"; not_slash "$root"
+    mapfile -t running < <(procs_of "$root")
+    if [[ ${#running[@]} -eq 0 ]]; then
+        info "nothing from $2 is running"
+        [[ "$1" == --stop ]] && { tidy_rootfs "$root" debug-cleanup >/dev/null 2>&1 || true; }
+        exit 0
+    fi
+    if [[ "$1" == --ps ]]; then
+        printf '%s\n' "${running[@]}"
+        if [[ -s "$root/.re-emu/sock/ports" ]]; then
+            echo "ports (in the firmware -> here):"
+            while read -r p a; do echo "    $p -> $a"; done <"$root/.re-emu/sock/ports"
+        fi
+        if [[ -s "$root/.re-emu/exec.log" ]]; then
+            ninj=$(grep -c '^!! ' "$root/.re-emu/exec.log" || true)
+            echo "programs started: $(wc -l <"$root/.re-emu/exec.log") (.re-emu/exec.log), command injections: ${ninj:-0}"
+        fi
+        exit 0
+    fi
+    pids=(); for l in "${running[@]}"; do pids+=("${l%% *}"); done
+    rp="$(cat "$root/.re-emu/sock/gdb-relay.pid" 2>/dev/null || true)"
+    if [[ "$rp" =~ ^[0-9]+$ ]] && tr '\0' ' ' <"/proc/$rp/cmdline" 2>/dev/null | grep -q '^python3 -I - '; then
+        kill "$rp" 2>/dev/null || true
+    fi
+    kill "${pids[@]}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        alive=0; for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
+        [[ $alive -eq 0 ]] && break; sleep 0.2
+    done
+    kill -9 "${pids[@]}" 2>/dev/null || true
+    info "stopped ${#pids[@]} program(s) from $2"
+    read -r nf nr < <(tidy_rootfs "$root" debug-cleanup 2>/dev/null) || true
+    [[ "${nf:-0}" -gt 0 ]] && info "made ${nf} file(s) the firmware created readable again (so copies and backups work)"
+    exit 0
+fi
+
+PORT="" NVRAM_FILE="" PRELOAD=1 STRACE=0 CPU="" EXPOSE=0 SHIFT=8000 NO_CONTAIN=0 WD=/ FIXUA=0 HOSTNET=0 FLASH_SRC="" FLASH_DEV=/dev/flash_chrdev FLASH_MODEL=""
+ENVS=()
+FUZZ=0 AFLCHILD=0 FZ_IN="" FZ_OUT="" FZ_NET="" AFL_EXTRA=() PASS=()
+NOASLR=0 NOCONF=0 LANS=() NOLAN=0 SHOWEXEC=0 GDB_EXEC="" BOOT=0 BOOT_SKIP=() BOOT_TIMEOUT=15 INJECT=1
+MGUARD="" TRIAGE=1 FRESH_TMP=0 FRESH_VAR=0 DIFF=1 CLIENTS=() NOCLIENT=0 PROCS=() PROC_OVERLAY="" SNAP_SAVE="" SNAP_FROM="" FOLLOW="" ENV_FILES=() LOADED=0
+parse_opts() {
+while [[ $# -gt 0 ]]; do
+    # PASS: the options that shape the box, repeated by AFL's wrapper (--fuzz).
+    case "$1" in
+        -n|--port-shift|-E|-C|--cpu|--flash|--flash-dev|--flash-model|--fuzz-net|--lan|--client|--proc|--proc-overlay|--env-file) PASS+=("$1" "${2:-}") ;;
+        --no-preload|--no-nvram|--no-aslr|--no-lan|--no-inject|--malloc-guard|--malloc-guard=*|--fix-unaligned|--no-client) PASS+=("$1") ;;
+    esac
+    case "$1" in
+        -g) PORT="${2:?-g needs a port}"; shift 2 ;;
+        -n) NVRAM_FILE="${2:?-n needs a file}"; shift 2 ;;
+        --fuzz) FUZZ=1; shift ;;
+        -i) FZ_IN="${2:?-i needs the seed folder}"; shift 2 ;;
+        -o) FZ_OUT="${2:?-o needs the findings folder}"; shift 2 ;;
+        --fuzz-net) FZ_NET="${2:?--fuzz-net needs udp:PORT or tcp:PORT}"; shift 2 ;;
+        --afl) AFL_EXTRA+=("${2:?--afl needs an afl-fuzz argument}"); shift 2 ;;
+        --afl-child) AFLCHILD=1; NOCONF=1; info() { :; }; shift ;;
+        --no-preload|--no-nvram) PRELOAD=0; shift ;;
+        --expose) EXPOSE=1; shift ;;
+        --no-contain) NO_CONTAIN=1; shift ;;
+        --port-shift) SHIFT="${2:?--port-shift needs a number}"; shift 2 ;;
+        -s|--strace) STRACE=1; shift ;;
+        -E) ENVS+=("${2:?-E needs VAR=VALUE}"); shift 2 ;;
+        -C) WD="/${2#/}"; WD="${WD:-/}"; shift 2 ;;
+        --cpu) CPU="${2:?--cpu needs a model}"; shift 2 ;;
+        --fix-unaligned) FIXUA=1; shift ;;
+        --host-net) HOSTNET=1; shift ;;
+        --flash) FLASH_SRC="${2:?--flash needs a file}"; shift 2 ;;
+        --flash-dev) FLASH_DEV="/${2#/}"; shift 2 ;;
+        --flash-model) FLASH_MODEL="${2:?--flash-model needs a model name}"; shift 2 ;;
+        --no-aslr) NOASLR=1; shift ;;
+        --no-conf) NOCONF=1; shift ;;
+        --lan) LANS+=("${2:?--lan needs IFACE=ADDRESS/BITS, e.g. br-lan=192.168.0.1/24}"); shift 2 ;;
+        --no-lan) NOLAN=1; shift ;;
+        --show-exec) SHOWEXEC=1; shift ;;
+        --gdb-exec) GDB_EXEC="${2:?--gdb-exec needs a program name or path}"; shift 2 ;;
+        --boot) BOOT=1; shift ;;
+        --boot-skip) BOOT_SKIP+=("${2:?--boot-skip needs an init script name}"); shift 2 ;;
+        --boot-timeout) BOOT_TIMEOUT="${2:?--boot-timeout needs seconds}"; shift 2 ;;
+        --no-inject) INJECT=0; shift ;;
+        --malloc-guard) MGUARD=on; shift ;;
+        --malloc-guard=*) MGUARD="${1#--malloc-guard=}"; shift ;;
+        --no-crash-report) TRIAGE=0; shift ;;
+        --fresh-tmp) FRESH_TMP=1; shift ;;
+        --fresh-var) FRESH_VAR=1; shift ;;
+        --no-diff) DIFF=0; shift ;;
+        --client) CLIENTS+=("${2:?--client needs IP or IP@MAC, e.g. 192.168.0.100@aa:bb:cc:dd:ee:01}"); shift 2 ;;
+        --no-client) NOCLIENT=1; shift ;;
+        --proc) PROCS+=("${2:?--proc needs /proc/PATH=FILE}"); shift 2 ;;
+        --proc-overlay) PROC_OVERLAY="${2:?--proc-overlay needs a folder}"; shift 2 ;;
+        --env-file) ENV_FILES+=("$(realpath -e "${2:?--env-file needs a file}" 2>/dev/null || echo "$2")"); shift 2 ;;
+        --loaded) LOADED=1; shift ;;
+        --follow-fork) FOLLOW=child; shift ;;
+        --follow-fork=*) FOLLOW="${1#--follow-fork=}"; shift ;;
+        --snapshot) SNAP_SAVE="${2:?--snapshot needs a name}"; shift 2 ;;
+        --from-snapshot) SNAP_FROM="${2:?--from-snapshot needs a name}"; shift 2 ;;
+        -h|--help) usage 0 ;;
+        --) shift; break ;;
+        -*) die "unknown option $1 (re-emu --help)" ;;
+        *) break ;;
+    esac
+done
+REST=("$@")
+}
+# Saved settings: <rootfs>.re-emu.conf next to the rootfs (where its
+# nvram.ini goes), one option per line as on the command line. They come
+# first, so options given on the command line win (or add, for -E and the
+# like). File names in it are relative to the file itself.
+CONF_ARGS=()
+CONF_FILE=""
+# (A first look only: options it can't take end that subshell, and are
+# reported by the real parse below, not by set -e ending re-emu without a word.)
+first="$(parse_opts "$@" >/dev/null 2>&1; printf '%s' "${REST[0]:-}"; [[ $NOCONF -eq 1 ]] && printf '\n-'; true)" || first=""
+if [[ -n "$first" && "$first" != *$'\n-' && -d "$first" ]]; then
+    named="$(realpath -ms "$first")"
+    CONF_FILE="$(dirname "$named")/$(basename "$named").re-emu.conf"
+    if [[ -f "$CONF_FILE" ]]; then
+        # Through a file, not <(...): a process substitution's failure is
+        # lost, and a settings file that can't be used must stop the run.
+        conf_words="$(mktemp "${TMPDIR:-/tmp}/re-emu-conf.XXXXXX")"
+        python3 -I - "$CONF_FILE" >"$conf_words" <<'PY' || { rm -f "$conf_words"; die "can't use $CONF_FILE (see above)"; }
+import os, shlex, sys
+path = sys.argv[1]
+base = os.path.dirname(os.path.abspath(path))
+FILES = {"--flash", "-n", "--env-file", "--proc-overlay"}   # options that name a file
+out = []
+for no, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
+    try:
+        words = shlex.split(line, comments=True)
+    except ValueError as e:
+        sys.exit("%s:%d: %s" % (path, no, e))
+    if not words:
+        continue
+    if not words[0].startswith("-") or words[0] == "--":
+        sys.exit("%s:%d: each line is an option (starting with -), not %r" % (path, no, words[0]))
+    if words[0] in FILES and len(words) > 1 and not os.path.isabs(words[1]):
+        words[1] = os.path.normpath(os.path.join(base, words[1]))
+    out += words
+sys.stdout.write("".join(w + "\0" for w in out))
+PY
+        mapfile -d '' -t CONF_ARGS <"$conf_words"
+        rm -f "$conf_words"
+    fi
+fi
+parse_opts "${CONF_ARGS[@]}" "$@"
+set -- "${REST[@]}"
+[[ $# -ge 2 || ( $BOOT -eq 1 && $# -ge 1 ) ]] || usage 2
+[[ $BOOT -eq 1 && ( $FUZZ -eq 1 || -n "$FZ_NET" ) ]] && die "--boot can't go with --fuzz or --fuzz-net"
+[[ "$BOOT_TIMEOUT" =~ ^[0-9]+$ && "$BOOT_TIMEOUT" -gt 0 ]] || die "--boot-timeout: a number of seconds"
+[[ "$SHIFT" =~ ^[0-9]{1,5}$ ]] || die "--port-shift $SHIFT: a number (8000: 80 -> 8080)"
+[[ -z "$PORT" || ( "$PORT" =~ ^[0-9]{1,5}$ && "$PORT" -gt 0 && "$PORT" -lt 65536 ) ]] || die "-g $PORT: a port number"
+[[ "$FLASH_DEV" == /dev/?* && "$FLASH_DEV" != *..* ]] || die "--flash-dev $FLASH_DEV: a device under /dev"
+# Whatever way re-emu ends, its own temporary files go.
+CRASH_MARK="" DIFF_BEFORE="" DIFF_MARK="" NET_HOLD=""
+cleanup() {
+    [[ -n "$NET_HOLD" ]] && { kill "$NET_HOLD" 2>/dev/null || true; }
+    rm -f -- ${CRASH_MARK:+"$CRASH_MARK"} ${DIFF_BEFORE:+"$DIFF_BEFORE"} ${DIFF_MARK:+"$DIFF_MARK"}
+}
+trap cleanup EXIT
+if [[ -n "$MGUARD" ]]; then
+    IFS=, read -ra mg_words <<<"$MGUARD"
+    for w in "${mg_words[@]}"; do
+        [[ "$w" =~ ^(on|overflow|underflow|quarantine:[0-9]+|history:[0-9]+|align:(1|2|4|8|16|32|64))$ ]] \
+            || die "--malloc-guard=$w: one or more of underflow, quarantine:N, history:N, align:N (comma-separated)"
+    done
+fi
+if [[ $FUZZ -eq 1 ]]; then
+    [[ -n "$FZ_IN" && -n "$FZ_OUT" ]] || die "--fuzz needs -i SEEDS and -o FINDINGS"
+    [[ -d "$FZ_IN" ]] || die "-i $FZ_IN: no such folder (put one or more example inputs in it)"
+    [[ -z "$PORT" ]] || die "--fuzz: AFL++ uses QEMU's debugger-free fork server; -g can't go with it"
+fi
+# --gdb-exec: -g is for that program, started later; the one named here runs
+# as usual (and --fix-unaligned, if given, attaches its own gdb to it).
+# --env-file: VAR=VALUE lines (# comments, blank lines), before the -E
+# ones, which win. The value is the rest of the line, as it is: no quotes.
+if [[ ${#ENV_FILES[@]} -gt 0 ]]; then
+    fe=()
+    for f in "${ENV_FILES[@]}"; do
+        [[ -f "$f" && -r "$f" ]] || die "--env-file $f: can't read it"
+        no=0
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            no=$((no + 1)); line="${line%$'\r'}"
+            [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+            [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "$f:$no: VAR=VALUE, not: $line"
+            fe+=("$line")
+        done <"$f"
+    done
+    ENVS=("${fe[@]}" "${ENVS[@]}")
+fi
+for n in "$SNAP_SAVE" "$SNAP_FROM"; do
+    [[ -z "$n" || "$n" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$ ]] || die "snapshot name $n: letters, digits, _ . - only"
+done
+[[ -n "$SNAP_FROM" && $FUZZ -eq 1 ]] && die "--from-snapshot can't go with --fuzz"
+for c in "${CLIENTS[@]}"; do
+    [[ "$c" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}(@([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})?$ ]] \
+        || die "--client $c: IP or IP@MAC, e.g. 192.168.0.100@aa:bb:cc:dd:ee:01"
+done
+for l in "${LANS[@]}"; do
+    [[ "$l" =~ ^[A-Za-z0-9_.:-]{1,15}=[0-9a-fA-F.:]+/[0-9]{1,3}(@([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})?$ ]] \
+        || die "--lan $l: IFACE=ADDRESS/BITS[@MAC], e.g. br-lan=192.168.0.1/24"
+done
+if [[ -n "$FOLLOW" ]]; then
+    [[ "$FOLLOW" == child || "$FOLLOW" == parent ]] || die "--follow-fork=$FOLLOW: child or parent"
+    [[ -n "$PORT" ]] || die "--follow-fork is for gdb: it needs -g PORT"
+fi
+CHILD_PORT=""
+if [[ -n "$GDB_EXEC" ]]; then
+    [[ -n "$PORT" ]] || die "--gdb-exec NAME needs -g PORT: the port its debugger is offered on"
+    [[ $FUZZ -eq 0 ]] || die "--gdb-exec can't go with --fuzz"
+    CHILD_PORT="$PORT" PORT=""
+fi
+if [[ -n "$FZ_NET" ]]; then
+    [[ "$FZ_NET" =~ ^(udp|tcp):[0-9]+$ ]] || die "--fuzz-net: udp:PORT or tcp:PORT, e.g. udp:20002"
+    ENVS+=("RE_EMU_FUZZ_NET=$FZ_NET")
+fi
+ROOTFS="$(realpath -e "$1" 2>/dev/null)" || die "no such rootfs: $1"
+not_slash "$ROOTFS"
+ROOTFS_NAMED="$(realpath -ms "$1")"        # as typed: nvram.ini goes next to this
+[[ -d "$ROOTFS" ]] || die "$1 is not a directory"
+shift
+[[ ${#CONF_ARGS[@]} -gt 0 ]] && info "settings from ${CONF_FILE/#$HOME/\~}: ${CONF_ARGS[*]}"
+
+# --boot: the firmware's own start-up, run by its own shell from a script
+# re-emu writes into .re-emu (boot.sh): OpenWrt-style /etc/rc.d/S* one at a
+# time (each with a time limit, --boot-skip NAME to leave one out), or else
+# its rcS, or else what /etc/inittab runs at sysinit. What they print goes to
+# .re-emu/boot.log; the daemons they start keep running, as on the device.
+if [[ $BOOT -eq 1 ]]; then
+    [[ $# -eq 0 ]] || die "--boot takes only the rootfs"
+    STATE_B="$ROOTFS/.re-emu"
+    [[ -L "$STATE_B" ]] && die "$STATE_B is a symbolic link; remove it"
+    mkdir -p "$STATE_B"
+    cat >"$STATE_B/boot.sh" <<'BOOT'
+# re-emu --boot: the firmware's start-up. Arguments: seconds each step may
+# take, then the init scripts to leave out (names without S10 and the like).
+T=$1; shift
+SKIP=" $* "
+L=/.re-emu/boot.log
+say() { echo "[re-emu] boot: $*" >&2; }
+if command -v usleep >/dev/null 2>&1; then
+    tick() { usleep 100000; }; TPS=10
+else
+    tick() { sleep 1; }; TPS=1
+fi
+# Still running (a finished one is a zombie until waited for)? Only shell
+# builtins here: some busybox builds run [ and echo as programs, which would
+# fill the exec log with this loop.
+alive() {
+    read -r st 2>/dev/null </proc/$1/stat || return 1
+    case "$st" in *") Z "*|*") X "*) return 1 ;; esac
+    return 0
+}
+# step NAME COMMAND...: run it, at most T seconds (or the 2nd argument's).
+step() {
+    name=$1; shift
+    echo "=== $name: $*" >>$L
+    "$@" </dev/null >>$L 2>&1 &
+    p=$!
+    n=0
+    lim=$((T * TPS))
+    while alive $p; do
+        n=$((n + 1))
+        case $((n >= lim)) in 1)
+            kill -9 $p 2>/dev/null
+            say "$name: still busy after ${T}s, stopped (the daemons it started keep running)"
+            wait $p 2>/dev/null
+            return ;;
+        esac
+        tick
+    done
+    wait $p
+    rc=$?
+    if [ $rc -eq 0 ]; then say "$name"; else say "$name: exit status $rc"; fi
+}
+ran=0
+for s in /etc/rc.d/S[0-9]*; do
+    [ -x "$s" ] || [ -f "$s" ] || continue
+    ran=1
+    b=${s##*/}
+    name=${b#S[0-9][0-9]}
+    case "$SKIP" in *" $name "*|*" $b "*) say "$name: skipped (--boot-skip)"; continue ;; esac
+    # As the kernel would: through its #! line (OpenWrt's is
+    # "#!/bin/sh /etc/rc.common", whose boot() starts the service).
+    read -r first <"$s"
+    case "$first" in
+        "#!"*rc.common*) act=boot ;;
+        *) act=start ;;
+    esac
+    case "$first" in
+        "#!"*) set -- ${first#\#!}; step "$name" "$@" "$s" $act ;;
+        *) step "$name" /bin/sh "$s" $act ;;
+    esac
+done
+if [ $ran -eq 0 ]; then
+    for r in /etc/init.d/rcS /etc/rc.d/rcS /etc_ro/init.d/rcS /etc_ro/rcS /etc/rcS /etc/init.d/rc.sysinit; do
+        if [ -f "$r" ]; then
+            ran=1
+            T=$((T * 4))
+            step "${r}" /bin/sh "$r"
+            break
+        fi
+    done
+fi
+if [ $ran -eq 0 ] && [ -f /etc/inittab ]; then
+    while IFS=: read -r id rl act cmd; do
+        [ "$act" = sysinit ] || continue
+        ran=1
+        step "inittab: $cmd" /bin/sh -c "$cmd"
+    done </etc/inittab
+fi
+[ $ran -eq 1 ] || { say "found no /etc/rc.d/S*, rcS or /etc/inittab sysinit line to run"; exit 1; }
+say "done; what the scripts printed is in .re-emu/boot.log"
+BOOT
+    : >"$STATE_B/boot.log"
+    info "boot: running the firmware's start-up (each step up to ${BOOT_TIMEOUT}s; .re-emu/boot.log)"
+    set -- /bin/sh /.re-emu/boot.sh "$BOOT_TIMEOUT" "${BOOT_SKIP[@]}"
+fi
+
+# The binary as the firmware sees it (BIN_GUEST, also its argv[0], which
+# busybox applets need) and the real file on disk (BIN_HOST). Given either a
+# path on disk inside the rootfs or a path inside the rootfs.
+resolve_bin() {
+    local given="$1" d t
+    d="$(realpath -m "$(dirname "$given")")"
+    if [[ ( -e "$given" || -L "$given" ) && ( "$d" == "$ROOTFS" || "$d" == "$ROOTFS"/* ) ]]; then
+        BIN_GUEST="${d#"$ROOTFS"}/$(basename "$given")"
+    else
+        BIN_GUEST="/${given#/}"
+    fi
+    BIN_GUEST="/${BIN_GUEST#/}"
+    # Follow symlinks inside the rootfs: an absolute link (/bin/ls ->
+    # /bin/busybox) points into the firmware, not at the host's /bin.
+    BIN_HOST="$ROOTFS$BIN_GUEST"
+    for _ in $(seq 40); do
+        [[ -L "$BIN_HOST" ]] || break
+        t="$(readlink "$BIN_HOST")"
+        if [[ "$t" == /* ]]; then BIN_HOST="$ROOTFS$t"; else BIN_HOST="$(dirname "$BIN_HOST")/$t"; fi
+        BIN_HOST="$(realpath -ms "$BIN_HOST")"
+    done
+    [[ -f "$BIN_HOST" ]] || die "can't find $given in $ROOTFS"
+    if [[ ! -x "$BIN_HOST" ]]; then
+        die "$BIN_GUEST isn't executable: the extraction lost the firmware's file
+    permissions (common when an archive inside the image is unpacked), and QEMU
+    won't run it. Restore them for every program in it with:
+        re-emu --fix-perms '$ROOTFS_NAMED'"
+    fi
+}
+resolve_bin "$1"; shift
+[[ -d "$ROOTFS$WD" ]] || die "-C $WD: no such directory in the firmware"
+# A script (#!/usr/bin/lua, #!/bin/sh): run the firmware's own interpreter
+# with it, as the kernel would.
+if [[ "$(head -c 2 "$BIN_HOST")" == '#!' ]]; then
+    script="$BIN_GUEST"
+    read -r interp iarg < <(head -n 1 "$BIN_HOST" | cut -c 3- | tr -d '\r')
+    [[ -n "$interp" ]] || die "$script starts with #! but names no interpreter"
+    resolve_bin "$interp"
+    [[ "$(head -c 2 "$BIN_HOST")" == '#!' ]] && die "$script's interpreter $interp is a script too"
+    info "$script is a script: running it with $BIN_GUEST${iarg:+ $iarg}"
+    set -- ${iarg:+"$iarg"} "$script" "$@"
+fi
+ARGV0="$BIN_GUEST"
+
+# -- CPU, byte order and ABI from the ELF header ----------------------------
+read -r QARCH TARGET MARCH LINK INTERP UPX <<<"$(python3 -I - "$BIN_HOST" 2>/dev/null <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    h = f.read(64)
+    if h[:4] != b"\x7fELF":
+        print("notelf - - - - -"); sys.exit()
+    bits = 64 if h[4] == 2 else 32
+    le = h[5] == 1
+    e = "<" if le else ">"
+    machine = struct.unpack(e + "H", h[18:20])[0]
+    if bits == 32:
+        flags = struct.unpack(e + "I", h[36:40])[0]
+        phoff, phentsize, phnum = struct.unpack(e + "I", h[28:32])[0], *struct.unpack(e + "HH", h[42:46])
+    else:
+        flags = struct.unpack(e + "I", h[48:52])[0]
+        phoff, phentsize, phnum = struct.unpack(e + "Q", h[32:40])[0], *struct.unpack(e + "HH", h[54:58])
+    dynamic, interp = False, "-"
+    for i in range(phnum):
+        f.seek(phoff + i * phentsize)
+        ph = f.read(phentsize)
+        if struct.unpack(e + "I", ph[:4])[0] == 3:         # PT_INTERP
+            dynamic = True
+            if bits == 32:
+                off, size = struct.unpack(e + "I", ph[4:8])[0], struct.unpack(e + "I", ph[16:20])[0]
+            else:
+                off, size = struct.unpack(e + "Q", ph[8:16])[0], struct.unpack(e + "Q", ph[32:40])[0]
+            f.seek(off)
+            interp = f.read(size).split(b"\0")[0].decode(errors="replace") or "-"
+    # UPX: a small unpacker stub that looks static; the program it unpacks
+    # in memory is usually dynamic and goes through the normal loader.
+    f.seek(0)
+    upx = "upx" if b"UPX!" in f.read(4096) else "-"
+link = "dynamic" if dynamic else "static"
+m = {
+    8:   "mips",   40: "arm",    183: "aarch64", 20: "ppc", 21: "ppc64",
+    3:   "i386",   62: "x86_64", 243: "riscv",   42: "sh4",
+}.get(machine)
+if m == "mips":
+    if bits == 64:
+        q, t = ("mips64el", "mips64el-linux-gnuabi64") if le else ("mips64", "mips64-linux-gnuabi64")
+        march = "mips64"
+    elif flags & 0x20:                                         # EF_MIPS_ABI2: n32
+        q, t = ("mipsn32el", "mips64el-linux-gnuabin32") if le else ("mipsn32", "mips64-linux-gnuabin32")
+        march = "mips64"
+    else:
+        q, t = ("mipsel", "mipsel-linux-gnu") if le else ("mips", "mips-linux-gnu")
+        march = "mips32"
+elif m == "arm":
+    hard = bool(flags & 0x400)                                 # EF_ARM_ABI_FLOAT_HARD
+    q = "arm" if le else "armeb"
+    t = ("arm" if le else "armeb") + ("-linux-gnueabihf" if hard else "-linux-gnueabi")
+    march = "armv6" if hard else "armv4t"
+elif m == "aarch64":
+    q, t, march = ("aarch64" if le else "aarch64_be"), ("aarch64" if le else "aarch64_be") + "-linux-gnu", "-"
+elif m == "ppc":
+    q, t, march = "ppc", "powerpc-linux-gnu", "-"
+elif m == "ppc64":
+    q, t, march = ("ppc64le", "powerpc64le-linux-gnu", "-") if le else ("ppc64", "powerpc64-linux-gnu", "-")
+elif m == "i386":
+    q, t, march = "i386", "i386-linux-gnu", "-"
+elif m == "x86_64":
+    q, t, march = "x86_64", "x86_64-linux-gnu", "-"
+elif m == "riscv":
+    q, t, march = ("riscv64", "riscv64-linux-gnu", "-") if bits == 64 else ("riscv32", "riscv32-linux-gnu", "-")
+elif m == "sh4":                                              # clang can't build for SuperH
+    q, t, march = ("sh4" if le else "sh4eb"), "-", "-"
+else:
+    q, t, march = "unknown:%d" % machine, "-", "-"
+print(q, t, march, link, interp, upx)
+PY
+)"
+[[ "$QARCH" == notelf ]] && die "$BIN_GUEST is not an ELF program or a #! script"
+[[ -n "$QARCH" && -n "$UPX" ]] || die "$BIN_GUEST: can't read its ELF header (a truncated or damaged file?)"
+[[ "$QARCH" == unknown:* ]] && die "$BIN_GUEST is for a CPU re-emu doesn't know (ELF machine ${QARCH#unknown:})"
+
+# The ELF loader it names must be in the rootfs (followed inside it).
+if [[ "$INTERP" != - ]]; then
+    li="$ROOTFS$INTERP"
+    for _ in $(seq 40); do
+        [[ -L "$li" ]] || break
+        t="$(readlink "$li")"
+        if [[ "$t" == /* ]]; then li="$ROOTFS$t"; else li="$(dirname "$li")/$t"; fi
+    done
+    if [[ ! -f "$li" ]]; then
+        die "$BIN_GUEST needs its loader $INTERP, which isn't in $ROOTFS_NAMED.
+    That's usually part of the firmware (an application or data partition)
+    rather than its whole root filesystem: point re-emu at the full rootfs
+    (the one with /lib and /bin/sh), or copy the firmware's /lib into this one."
+    fi
+fi
+if [[ "$UPX" == upx ]]; then
+    info "$BIN_GUEST is packed with UPX: Ghidra and gdb see only the unpacker until"
+    info "you unpack a copy: upx -d -o $(basename "$BIN_GUEST").unpacked <file>  (sudo apt install upx-ucl)"
+    # The stub has no loader of its own, but the program it unpacks usually
+    # does, and that loader honours LD_PRELOAD: keep the preload library.
+    LINK=packed
+fi
+
+QEMU=""
+for q in "qemu-$QARCH-static" "qemu-$QARCH"; do
+    command -v "$q" >/dev/null 2>&1 && { QEMU="$q"; break; }
+done
+[[ -n "$QEMU" ]] || die "qemu-$QARCH not found. Install QEMU user mode: sudo apt install qemu-user"
+info "$BIN_GUEST: $QARCH, $LINK -> $QEMU"
+
+QARGS=()
+[[ -n "$CPU" ]] && QARGS+=(-cpu "$CPU")
+[[ $STRACE -eq 1 ]] && QARGS+=(-strace)
+for e in "${ENVS[@]}"; do QARGS+=(-E "$e"); done
+
+# -- The preload library --------------------------------------------------------
+STATE="$ROOTFS/.re-emu"
+# Never through a link: re-emu writes here with your permissions.
+[[ -L "$STATE" ]] && die "$STATE is a symbolic link; remove it (re-emu keeps its state in a real folder)"
+if [[ -d "$STATE" ]] && [[ -n "$(find "$STATE" -maxdepth 1 -type l -print -quit)" ]]; then
+    die "$STATE contains symbolic links, which re-emu never makes (firmware run by an
+    older re-emu, or by hand, may have planted them). Delete $STATE and run again."
+fi
+mkdir -p "$STATE"
+# put_file SRC DST: never written in place. Programs still running from an
+# earlier run have the old file mapped (the library, the libc stand-in), and
+# a file cut short under them is a SIGBUS; a new file under the old name
+# leaves theirs alone.
+put_file() { cp "$1" "$2.$$.tmp" && mv -f "$2.$$.tmp" "$2"; }
+# Nothing from this rootfs running: tidy what earlier runs left (file modes
+# the firmware garbled, re-emu's stale markers; see tidy_rootfs).
+NONE_RUNNING=0
+if [[ $AFLCHILD -eq 0 && -z "$(procs_of "$ROOTFS")" ]]; then
+    NONE_RUNNING=1
+    tidy_rootfs "$ROOTFS" >/dev/null 2>&1 || true
+    # --fresh-tmp / --fresh-var folders of earlier runs: nothing uses them
+    # now. Each is named after the re-emu that made it: one still alive is
+    # another run starting at this moment, whose program isn't up yet.
+    if [[ -d "$STATE/fresh" && ! -L "$STATE/fresh" ]]; then
+        for d in "$STATE/fresh"/*; do
+            [[ -d "$d" && ! -L "$d" ]] || continue
+            fp="${d##*/}"
+            if [[ "$fp" =~ ^[0-9]+$ && -r "/proc/$fp/cmdline" ]] && tr '\0' ' ' 2>/dev/null <"/proc/$fp/cmdline" | grep -q 're-emu'; then continue; fi
+            rm -rf "$d"
+        done
+    fi
+fi
+# Where this run's /tmp and /var are kept, under .re-emu (see mkdirs in
+# re-emu-nvram.py, and the mounts below).
+TMP_AT=tmp VAR_AT=var EC_AT=-
+[[ $FRESH_TMP -eq 1 ]] && TMP_AT="fresh/$$/tmp"
+[[ $FRESH_VAR -eq 1 ]] && VAR_AT="fresh/$$/var"
+# copy_tree SRC DST: files, folders and links (not sockets: a socket in a
+# copy is a dead end), modes kept
+copy_tree() {
+    mkdir -p "$2" && tar -C "$1" -cf - . 2>/dev/null | tar -C "$2" -xf - 2>/dev/null
+}
+# --from-snapshot NAME: this run's /tmp, /var and /etc/config are a fresh
+# copy of the snapshot's (the rootfs's own /etc/config is left as it is:
+# the copy is mounted over it inside the run).
+if [[ -n "$SNAP_FROM" ]]; then
+    snap="$STATE/snapshots/$SNAP_FROM"
+    [[ -d "$snap" && ! -L "$snap" ]] || die "no snapshot called $SNAP_FROM (re-emu --snapshots '$ROOTFS_NAMED' lists them)"
+    for t in tmp var etc-config; do
+        [[ -d "$snap/$t" ]] || continue
+        copy_tree "$snap/$t" "$STATE/fresh/$$/$t" || die "--from-snapshot: couldn't copy $snap/$t"
+        case $t in tmp) TMP_AT="fresh/$$/tmp" ;; var) VAR_AT="fresh/$$/var" ;; etc-config) EC_AT="fresh/$$/etc-config" ;; esac
+    done
+    info "from snapshot $SNAP_FROM: a copy of its$([[ -d "$snap/tmp" ]] && echo " /tmp")$([[ -d "$snap/var" ]] && echo " /var")$([[ -d "$snap/etc-config" ]] && echo " /etc/config") (in .re-emu/fresh/$$)"
+fi
+# preload_how: "preload" when the firmware's loader honours LD_PRELOAD (or
+# re-emu can't tell), "shadow" when it doesn't and re-emu built the libc
+# stand-in (in $STATE/shadow), "none" when it doesn't and can't.
+preload_how() {
+    local cache="$STATE/loader.preload" key bb t real dir
+    [[ "$INTERP" == - ]] && { echo preload; return; }
+    key="$INTERP $(stat -L -c %s:%Y "$ROOTFS$INTERP" 2>/dev/null) $sum cpu=${CPU:-}"
+    if [[ -r "$cache" && "$(head -n1 "$cache")" == "$key" ]]; then
+        local how; how="$(sed -n 2p "$cache")"
+        [[ "$how" != shadow || ( -s "$STATE/shadow/libc.so.0" && -s "$STATE/libc.real" && -s "$STATE/shadow/real.path" ) ]] \
+            && { echo "$how"; return; }
+    fi
+    # A harmless program through the same loader: the firmware's busybox,
+    # as a shell that says one word.
+    bb=""
+    for t in /bin/busybox /usr/bin/busybox; do
+        [[ -f "$ROOTFS$t" && ! -L "$ROOTFS$t" ]] || continue
+        [[ "$(readelf -l "$ROOTFS$t" 2>/dev/null | sed -n 's/.*interpreter: \(.*\)\]/\1/p')" == "$INTERP" ]] && { bb="$t"; break; }
+    done
+    [[ -n "$bb" ]] || { echo preload; return; }
+    # Boxed like the run itself where this machine can (rootfs as /, no
+    # network): it is the firmware's code, even if only "busybox true". Only
+    # when that can't be done (then the run isn't contained either) with -L.
+    local said="" boxed=0 qp prc=0
+    qp="$(readlink -f "$(command -v "$QEMU")")"
+    if [[ $NO_CONTAIN -eq 0 ]] && file -L "$qp" 2>/dev/null | grep -q 'static' \
+            && unshare --user --map-root-user --mount --net true 2>/dev/null; then
+        : >"$STATE/qemu"
+        if said="$(timeout 20 unshare --user --map-root-user --mount --net -- /bin/sh -c '
+                r=$1 q=$2; shift 2
+                mount --bind "$q" "$r/.re-emu/qemu" || exit 125
+                exec unshare --root="$r" --wd=/ /.re-emu/qemu "$@"' re-emu "$ROOTFS" "$qp" ${CPU:+-cpu "$CPU"} \
+                -E LD_PRELOAD=/.re-emu/preload.so -E RE_EMU_PROBE=1 "$bb" sh -c 'echo re-emu-probe-ran >&2' 2>&1 >/dev/null)"; then
+            boxed=1
+        fi
+    fi
+    if [[ $boxed -eq 0 ]]; then
+        said="$(cd "$ROOTFS" && timeout 20 "$QEMU" -L "$ROOTFS" ${CPU:+-cpu "$CPU"} \
+            -E LD_PRELOAD=/.re-emu/preload.so -E RE_EMU_PROBE=1 "$ROOTFS$bb" sh -c 'echo re-emu-probe-ran >&2' 2>&1 >/dev/null)" || prc=$?
+    fi
+    if [[ "$said" == *re-emu-preload-loaded* ]]; then
+        printf '%s\npreload\n' "$key" >"$cache"; echo preload; return
+    fi
+    # The library didn't say it loaded. That is the loader's answer only if
+    # the program ran: its shell says so itself (not its exit status: which
+    # applets a busybox has, and what they return, varies). If it didn't run
+    # (a CPU model it needs: --cpu; a timeout), nothing is known about the
+    # loader, and nothing is remembered.
+    if [[ "$said" != *re-emu-probe-ran* ]]; then
+        info "couldn't ask this firmware's loader whether it honours LD_PRELOAD ($bb didn't run: status $prc):"
+        info "  taking it that it does; asked again next run"
+        echo preload; return
+    fi
+    # Ignored. The stand-in: only for uClibc (libc.so.0), the case met so far.
+    real=""
+    for dir in /lib /usr/lib; do
+        [[ -e "$ROOTFS$dir/libc.so.0" ]] || continue
+        real="$dir/libc.so.0"
+        for _ in $(seq 20); do
+            [[ -L "$ROOTFS$real" ]] || break
+            t="$(readlink "$ROOTFS$real")"
+            if [[ "$t" == /* ]]; then real="$t"; else real="$(dirname "$real")/$t"; fi
+            real="$(realpath -ms "$real")"
+        done
+        break
+    done
+    if [[ -z "$real" || ! -f "$ROOTFS$real" ]]; then
+        printf '%s\nnone\n' "$key" >"$cache"; echo none; return
+    fi
+    local shadow="$CACHE/re-emu-shadow-$TARGET-$MARCH-$sum.so"
+    if [[ ! -s "$shadow" ]]; then
+        printf 'void re_emu_stub(void){}\n' >"$CACHE/stub.$$.c"
+        clang --target="$TARGET" "${mflags[@]}" -fPIC -shared -nostdlib -fuse-ld=lld \
+              -Wl,-soname,/.re-emu/libc.real -o "$CACHE/stub.$$.so" "$CACHE/stub.$$.c" \
+        && clang --target="$TARGET" "${mflags[@]}" -O2 -fPIC -shared -nostdlib \
+              -ffreestanding -fno-builtin -fno-stack-protector -fuse-ld=lld \
+              -Wl,-init=re_emu_loaded -Wl,-fini=re_emu_fini -Wl,-soname,libc.so.0 \
+              -o "$shadow.$$.tmp" "$SHIM_SRC" "$CACHE/stub.$$.so" \
+        && mv -f "$shadow.$$.tmp" "$shadow"
+        rm -f "$CACHE/stub.$$.c" "$CACHE/stub.$$.so" "$shadow.$$.tmp"
+    fi
+    [[ -s "$shadow" ]] || { printf '%s\nnone\n' "$key" >"$cache"; echo none; return; }
+    # The stand-in loads the real libc as /.re-emu/libc.real: a copy of it.
+    mkdir -p "$STATE/shadow"
+    put_file "$shadow" "$STATE/shadow/libc.so.0"
+    put_file "$ROOTFS$real" "$STATE/libc.real"
+    printf '%s\n' "$real" >"$STATE/shadow/real.path"
+    printf '%s\nshadow\n' "$key" >"$cache"
+    echo shadow
+}
+
+NVRAM=0
+NETRISK=""      # why binds can't be kept local, should it share this machine's network
+if [[ $PRELOAD -eq 1 && "$LINK" == static ]]; then
+    info "statically linked: nothing can be preloaded, so no NVRAM answers and no crash report"
+    [[ -n "$MGUARD" ]] && info "--malloc-guard can't work either: its allocator is in that library (statically linked programs carry their own malloc)"
+    NETRISK="statically linked"
+    PRELOAD=0
+elif [[ $PRELOAD -eq 1 && "$TARGET" == - ]]; then
+    info "no preload library for $QARCH (clang can't build for it): no NVRAM answers"
+    NETRISK="no preload library for $QARCH"
+    PRELOAD=0
+elif [[ $PRELOAD -eq 0 ]]; then
+    NETRISK="--no-preload"
+fi
+if [[ $PRELOAD -eq 1 ]]; then
+    [[ -r "$SHIM_SRC" ]] || die "$SHIM_SRC missing - re-run install-re-tools.sh (or use --no-preload)"
+    for t in clang ld.lld; do
+        command -v "$t" >/dev/null 2>&1 || die "$t not found (sudo apt install clang lld), or use --no-preload"
+    done
+    # One build per CPU, rebuilt when the source changes.
+    # (the build's own flags count too: a build with other flags is another)
+    sum="$({ cat "$SHIM_SRC"; echo "flags: -init=re_emu_loaded -fini=re_emu_fini"; } | sha256sum | cut -c1-12)"
+    SO="$CACHE/re-emu-preload-$TARGET-$MARCH-$sum.so"
+    mflags=()
+    if [[ "$MARCH" != - ]]; then mflags+=("-march=$MARCH"); fi
+    if [[ "$TARGET" == *gnueabihf ]]; then mflags+=(-mfpu=vfp -mfloat-abi=hard); fi
+    if [[ ! -s "$SO" ]]; then
+        mkdir -p "$CACHE"
+        clang --target="$TARGET" "${mflags[@]}" -O2 -fPIC -shared -nostdlib \
+              -ffreestanding -fno-builtin -fno-stack-protector -fuse-ld=lld \
+              -Wl,-init=re_emu_loaded -Wl,-fini=re_emu_fini \
+              -o "$SO.$$.tmp" "$SHIM_SRC" \
+            || die "couldn't build the preload library for $TARGET (try --no-preload)"
+        mv -f "$SO.$$.tmp" "$SO"         # unique tmp: two re-emus may build at once
+        info "built the preload library for $TARGET"
+    fi
+    mkdir -p "$STATE"
+    rm -f "$STATE/nvramfake.so"                  # older re-emu's name
+    put_file "$SO" "$STATE/preload.so"
+    # --malloc-guard: the same library with the guarded allocator compiled
+    # in (-DRE_EMU_MALLOC_GUARD), under names of its own, so runs without the
+    # option keep the plain one, even while a guarded run is going.
+    PRELOAD_SO=preload.so SHADOW_SO=libc.so.0 GUARD_FLAGS=()
+    if [[ -n "$MGUARD" ]]; then
+        GUARD_FLAGS=(-DRE_EMU_MALLOC_GUARD)
+        SOG="$CACHE/re-emu-preload-guard-$TARGET-$MARCH-$sum.so"
+        if [[ ! -s "$SOG" ]]; then
+            clang --target="$TARGET" "${mflags[@]}" -O2 -fPIC -shared -nostdlib \
+                  -ffreestanding -fno-builtin -fno-stack-protector -fuse-ld=lld \
+                  -Wl,-init=re_emu_loaded -Wl,-fini=re_emu_fini "${GUARD_FLAGS[@]}" \
+                  -o "$SOG.$$.tmp" "$SHIM_SRC" \
+                || die "couldn't build the --malloc-guard library for $TARGET"
+            mv -f "$SOG.$$.tmp" "$SOG"
+        fi
+        put_file "$SOG" "$STATE/preload-guard.so"
+        PRELOAD_SO=preload-guard.so SHADOW_SO=libc-guard.so.0
+    fi
+    # Does this firmware's loader honour LD_PRELOAD? Asked once per loader,
+    # of its own busybox ("true": nothing else runs), and remembered. Some
+    # don't (TP-Link's Realtek uClibc): then the same library goes in front
+    # of the firmware's libc instead, through LD_LIBRARY_PATH, which they do
+    # honour: a copy named libc.so.0 that loads the real libc by its full
+    # path. Every program, and every one it starts, then has it just ahead
+    # of libc.
+    HOW="$(preload_how)"
+    if [[ "$HOW" == shadow && -n "$MGUARD" ]]; then
+        # The stand-in again, with the guarded allocator.
+        shg="$CACHE/re-emu-shadow-guard-$TARGET-$MARCH-$sum.so"
+        if [[ ! -s "$shg" ]]; then
+            printf 'void re_emu_stub(void){}\n' >"$CACHE/stub.$$.c"
+            clang --target="$TARGET" "${mflags[@]}" -fPIC -shared -nostdlib -fuse-ld=lld \
+                  -Wl,-soname,/.re-emu/libc.real -o "$CACHE/stub.$$.so" "$CACHE/stub.$$.c" \
+            && clang --target="$TARGET" "${mflags[@]}" -O2 -fPIC -shared -nostdlib \
+                  -ffreestanding -fno-builtin -fno-stack-protector -fuse-ld=lld \
+                  -Wl,-init=re_emu_loaded -Wl,-fini=re_emu_fini -Wl,-soname,libc.so.0 "${GUARD_FLAGS[@]}" \
+                  -o "$shg.$$.tmp" "$SHIM_SRC" "$CACHE/stub.$$.so" \
+            && mv -f "$shg.$$.tmp" "$shg"
+            rm -f "$CACHE/stub.$$.c" "$CACHE/stub.$$.so" "$shg.$$.tmp"
+        fi
+        [[ -s "$shg" ]] || die "couldn't build the --malloc-guard libc stand-in for $TARGET"
+        put_file "$shg" "$STATE/shadow/$SHADOW_SO"
+    fi
+    if [[ "$HOW" == shadow ]]; then
+        REAL_LIBC="$(cat "$STATE/shadow/real.path")"
+        if [[ ! -e "$STATE/shadow/told" ]]; then
+            info "this firmware's loader ignores LD_PRELOAD: re-emu's library goes in front of"
+            info "  its libc instead (said once; see .re-emu/loader.preload)"
+            : >"$STATE/shadow/told"
+        fi
+    else
+        QARGS+=(-E "LD_PRELOAD=/.re-emu/$PRELOAD_SO")
+    fi
+    if [[ -n "$MGUARD" ]]; then
+        QARGS+=(-E "RE_EMU_MALLOC_GUARD=$MGUARD")
+        mg_desc="the guard page after each block (overflows)"
+        [[ ",$MGUARD," == *,underflow,* ]] && mg_desc="the guard page before each block (underflows)"
+        info "malloc-guard: every allocation in a mapping of its own, $mg_desc;"
+        info "  freed blocks made inaccessible (use after free faults too)"
+    fi
+    # The library creates this when it loads; see the check after the run.
+    LOADED_MARK="$STATE/sock/loaded.$$"
+    QARGS+=(-E "RE_EMU_LOADED=/.re-emu/sock/loaded.$$")
+
+    # Network: loopback only unless --expose; low ports shifted either way.
+    low="$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)"
+    QARGS+=(-E "RE_EMU_LOWPORT=$low" -E "RE_EMU_SHIFT=$SHIFT")
+    if [[ $EXPOSE -eq 1 ]]; then
+        QARGS+=(-E RE_EMU_BIND=expose)
+        info "--expose: its network services are reachable from your network too"
+    elif [[ "$QARCH" == i386 || "$QARCH" == riscv32 ]]; then
+        NETRISK="$QARCH (the bind hook isn't built for it)"
+    fi
+
+    # NVRAM: only when the program or a library it loads uses it (or -n).
+    nv_files=("$BIN_HOST")
+    while read -r lib; do
+        for dir in lib usr/lib lib32 usr/lib32 lib64 usr/lib64; do
+            [[ -f "$ROOTFS/$dir/$lib" ]] && { nv_files+=("$ROOTFS/$dir/$lib"); break; }
+        done
+    done < <(readelf -D -d "$BIN_HOST" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+    NVRE='nvram_(get|bufget|safe_get|get_adv|nget)|acosNvramConfig_get|acos_nvram_get|envram_get|artblock_get'
+    if [[ -n "$NVRAM_FILE" ]] || grep -a -q -E "$NVRE" "${nv_files[@]}"; then
+        NVRAM=1
+    elif [[ $BOOT -eq 1 ]] && grep -r -a -q -E "$NVRE" "$ROOTFS/lib" "$ROOTFS/usr/lib" "$ROOTFS/sbin" "$ROOTFS/usr/sbin" 2>/dev/null; then
+        NVRAM=1                       # a whole boot: whatever it starts may use it
+    fi
+fi
+if [[ $NVRAM -eq 1 ]]; then
+    # Named after the rootfs, so two firmwares side by side keep their own;
+    # a plain nvram.ini from an earlier re-emu is still used if it's there.
+    if [[ -z "$NVRAM_FILE" ]]; then
+        NVRAM_FILE="$(dirname "$ROOTFS_NAMED")/$(basename "$ROOTFS_NAMED").nvram.ini"
+        old="$(dirname "$ROOTFS_NAMED")/nvram.ini"
+        [[ ! -e "$NVRAM_FILE" && -e "$old" ]] && NVRAM_FILE="$old"
+    fi
+    mkdir -p "$STATE"
+    # The firmware's own defaults, worked out once (re-emu-nvram.py):
+    # compiled-in tables and default files. --nvram-defaults redoes it.
+    if [[ ! -s "$STATE/nvram.defaults" ]]; then
+        nvram_defaults "$ROOTFS" "$STATE" || true
+    fi
+    if [[ ! -e "$NVRAM_FILE" ]]; then
+        cat >"$NVRAM_FILE" <<'INI'
+# Your NVRAM values for re-emu: one key=value per line; # starts a comment.
+# They override the firmware's own defaults, which re-emu works out from the
+# firmware into <rootfs>/.re-emu/nvram.defaults (each value says where it
+# came from). Keys the program asks for that neither has are listed when it
+# exits: add a plausible value here and run again.
+INI
+        info "created $NVRAM_FILE for your own values"
+    fi
+    info "NVRAM answers from the firmware's defaults, overridden by $NVRAM_FILE"
+    # Later lines win: defaults first, then yours.
+    cat "$STATE/nvram.defaults" "$NVRAM_FILE" >"$STATE/nvram.ini" 2>/dev/null \
+        || cp "$NVRAM_FILE" "$STATE/nvram.ini"
+    : >"$STATE/nvram.missing"
+fi
+
+# -- Contained, if this machine allows it --------------------------------------
+CONTAIN=0
+QEMU_PATH="$(readlink -f "$(command -v "$QEMU")")"
+if [[ $NO_CONTAIN -eq 1 ]]; then
+    info "--no-contain: programs it starts (/bin/sh -c ..., system()) will be YOUR system's"
+else
+    why=""
+    if ! command -v unshare >/dev/null 2>&1 || ! command -v chroot >/dev/null 2>&1; then
+        why="unshare/chroot missing (util-linux, coreutils)"
+    elif ! unshare --user --map-root-user --mount true 2>/dev/null; then
+        why="this system doesn't allow unprivileged user namespaces"
+    elif ! file -L "$QEMU_PATH" 2>/dev/null | grep -q 'static'; then
+        why="$QEMU is dynamically linked, so it can't run inside the rootfs (install qemu-user-static)"
+    else
+        case "$QARCH" in
+            i386|x86_64) ;;              # runs natively on this machine
+            *)  bf="/proc/sys/fs/binfmt_misc/qemu-$QARCH"
+                if [[ ! -r "$bf" ]] || ! grep -q '^enabled' "$bf"; then
+                    why="no kernel QEMU handler for $QARCH (sudo apt install qemu-user-binfmt)"
+                elif ! grep -q '^flags:.*F' "$bf"; then
+                    why="the kernel's QEMU handler for $QARCH lacks the F flag"
+                fi ;;
+        esac
+    fi
+    if [[ -z "$why" ]]; then
+        CONTAIN=1
+        info "contained: the rootfs is its /, and programs it starts come from the firmware"
+    else
+        info "NOT contained: $why."
+        info "Programs it starts (/bin/sh -c ..., system()) will be YOUR system's, not the firmware's."
+    fi
+fi
+# Fuzzing: AFL++'s own QEMU (afl-qemu-trace, built static by --build-afl)
+# runs the program, inside the same box. Never uncontained: a fuzzer is
+# looking for exactly the inputs that make a program run commands.
+AFL_DIR="$RE_ROOT/afl"
+if [[ $FUZZ -eq 1 || $AFLCHILD -eq 1 ]]; then
+    [[ $CONTAIN -eq 1 ]] || die "--fuzz needs a contained run, and this one isn't (see above)"
+    AFL_QEMU="$AFL_DIR/afl-qemu-trace-$QARCH"
+    [[ -x "$AFL_QEMU" ]] || die "no AFL++ QEMU for $QARCH yet: build it once with  re-emu --build-afl $QARCH"
+    [[ $AFLCHILD -eq 1 ]] && QEMU_PATH="$AFL_QEMU"
+fi
+if [[ -n "$FZ_NET" && ( $PRELOAD -eq 0 || "${HOW:-none}" == none ) ]]; then
+    die "--fuzz-net needs re-emu's library in the firmware, which this run doesn't have"
+fi
+
+# -- Flash ---------------------------------------------------------------------
+FLASHARG=-
+if [[ -n "$FLASH_SRC" ]]; then
+    [[ $CONTAIN -eq 1 ]] || die "--flash needs a contained run (it puts a device in the firmware's /dev)"
+    [[ $PRELOAD -eq 1 && "${HOW:-none}" != none ]] \
+        || die "--flash needs re-emu's library in the firmware, which this run doesn't have"
+    [[ -r "$FLASH_SRC" ]] || die "--flash: can't read $FLASH_SRC"
+    [[ -r "$FLASHHELPER" ]] || die "missing $FLASHHELPER: run the re-emu installer again"
+    src_key="$(realpath "$FLASH_SRC") $(stat -c %s:%Y "$FLASH_SRC") $FLASH_MODEL"
+    if [[ ! -s "$STATE/flash.bin" || "$(cat "$STATE/flash.src" 2>/dev/null)" != "$src_key" ]]; then
+        rm -f "$STATE/flash.bin.tmp"
+        out="$(python3 -I "$FLASHHELPER" build "$FLASH_SRC" "$STATE/flash.bin.tmp" ${FLASH_MODEL:+"$FLASH_MODEL"} 2>&1)" \
+            || die "--flash: $out"
+        mv -f "$STATE/flash.bin.tmp" "$STATE/flash.bin"
+        printf '%s\n' "$src_key" >"$STATE/flash.src"
+        info "flash: $out"
+    else
+        info "flash: .re-emu/flash.bin, as the firmware last left it"
+    fi
+    info "flash: served at $FLASH_DEV"
+    QARGS+=(-E "RE_EMU_FLASH_DEV=$FLASH_DEV" -E "RE_EMU_FLASH_IMG=/.re-emu/flash.bin")
+    FLASHARG="$FLASH_DEV"
+fi
+
+# -- Network -------------------------------------------------------------------
+# Contained runs get a network namespace of their own (re-emu-net.py): the
+# first run on a rootfs makes it, later ones join it while it's alive.
+NETMODE=host NET_PID=""
+if [[ $FUZZ -eq 1 || $AFLCHILD -eq 1 ]]; then
+    # A namespace of its own for every fuzzing process: loopback only, no
+    # relays, nothing shared with other runs.
+    NETMODE=fuzz
+    info "network: its own (only loopback), nothing relayed while fuzzing"
+elif [[ $CONTAIN -eq 1 && $HOSTNET -eq 0 ]]; then
+    if [[ ! -r "$NETHELPER" ]]; then
+        info "no $NETHELPER (run the re-emu installer again): sharing this machine's network"
+    elif ! command -v nsenter >/dev/null 2>&1; then
+        info "no nsenter (util-linux): sharing this machine's network"
+    else
+        mkdir -p "$STATE/sock"
+        NET_PID="$(cat "$STATE/sock/net.pid" 2>/dev/null || true)"
+        # The inner relay leaves a few seconds after the last program in its
+        # namespace has, and this run's program isn't in it for a while yet
+        # (the set-up below). So something of this run goes in now, which
+        # keeps the relay; if it has left already, the namespace is a new one.
+        if relay_of "$NET_PID" "$STATE"; then
+            nsenter --target "$NET_PID" --user --net --preserve-credentials -- sleep 120 </dev/null >/dev/null 2>&1 &
+            NET_HOLD=$!
+            sleep 0.2
+            if ! kill -0 "$NET_HOLD" 2>/dev/null || ! relay_of "$NET_PID" "$STATE"; then
+                kill "$NET_HOLD" 2>/dev/null || true
+                NET_HOLD=""
+            fi
+        fi
+        if [[ -n "$NET_HOLD" ]]; then
+            NETMODE=join
+            info "network: joining this rootfs's network namespace (relay pid $NET_PID); its ports are relayed to $([[ $EXPOSE -eq 1 && $NONE_RUNNING -eq 1 ]] && echo "0.0.0.0 (--expose)" || { [[ $NONE_RUNNING -eq 1 ]] && echo 127.0.0.1 || echo "where they are now"; })"
+        else
+            NETMODE=new NET_PID=""
+            rm -f "$STATE/sock/net.pid" "$STATE/sock/ports" "$STATE/sock"/tcp-* "$STATE/sock"/udp-* \
+                  "$STATE/sock/clients" "$STATE/sock/lan.spec"         # a new namespace's own
+            info "network: its own (only loopback); its ports are relayed to $([[ $EXPOSE -eq 1 ]] && echo "0.0.0.0 (--expose)" || echo 127.0.0.1)"
+        fi
+        # The outer relay: on this machine, detached, logging to .re-emu/net.log
+        # (never to this terminal or a pipe it would keep open; and not in
+        # sock/, where the firmware could put a link in its place).
+        # One still here from an earlier run is used again only with the same
+        # settings (it ends "outer STATE SHIFT ADDRESS"): a relay started
+        # with --expose must not serve a run without it. Then it is replaced,
+        # unless programs from this rootfs are still running: they keep the
+        # relay they are being reached through, and re-emu says so.
+        OUTER_ADDR="$([[ $EXPOSE -eq 1 ]] && echo 0.0.0.0 || echo 127.0.0.1)"
+        OUTER_PID="$(cat "$STATE/sock/outer.pid" 2>/dev/null || true)"
+        if relay_of "$OUTER_PID" "$STATE"; then
+            mapfile -d '' -t oa 2>/dev/null <"/proc/$OUTER_PID/cmdline" || oa=()
+            on=${#oa[@]}
+            if [[ $on -ge 2 && ( "${oa[on-2]}" != "$SHIFT" || "${oa[on-1]}" != "$OUTER_ADDR" ) ]]; then
+                if [[ "$NETMODE" == new || $NONE_RUNNING -eq 1 ]]; then
+                    kill "$OUTER_PID" 2>/dev/null || true
+                    for _ in $(seq 20); do kill -0 "$OUTER_PID" 2>/dev/null || break; sleep 0.1; done
+                    kill -9 "$OUTER_PID" 2>/dev/null || true
+                    rm -f "$STATE/sock/outer.pid" "$STATE/sock/ports"
+                    OUTER_PID=""
+                else
+                    info "network: its ports stay relayed to ${oa[on-1]} (port shift ${oa[on-2]}), as the programs already"
+                    info "  running have them; to change that: re-emu --stop '$ROOTFS_NAMED', then run again"
+                fi
+            fi
+        fi
+        if relay_of "$OUTER_PID" "$STATE"; then
+            # It leaves 20 seconds after the inner relay has: told to wait
+            # for this run's, which starts only once the run is set up.
+            : >"$STATE/sock/outer.wait"
+        else
+            setsid python3 -I "$NETHELPER" outer "$STATE" "$SHIFT" "$OUTER_ADDR" \
+                </dev/null >>"$STATE/net.log" 2>&1 &
+        fi
+    fi
+fi
+
+# The router's LAN in its namespace (re-emu-net.py up): an interface with
+# its address, so programs that look up br-lan or bind 192.168.0.1 find
+# them. Made with a new namespace (later runs join it, LAN and all).
+LANSPEC=""
+if [[ ( "$NETMODE" == new || "$NETMODE" == fuzz ) && $NOLAN -eq 0 ]]; then
+    if [[ ${#LANS[@]} -gt 0 ]]; then
+        LANSPEC="$(IFS=,; echo "${LANS[*]}")"
+        info "network: LAN as given: $LANSPEC"
+    elif LANSPEC="$(python3 -I "$NETHELPER" lan-guess "$ROOTFS" "$STATE/nvram.ini" 2>"$STATE/lan.why")"; then
+        info "network: LAN $LANSPEC (from $(cat "$STATE/lan.why"); --lan to change, --no-lan for none)"
+    else
+        info "$(cat "$STATE/lan.why")"; LANSPEC=""
+    fi
+    rm -f "$STATE/lan.why"
+fi
+
+# The libc stand-in: contained, it's mounted over the firmware's own libc
+# (programs started with a cleared environment, like a web server's CGI,
+# get it too); with -L only LD_LIBRARY_PATH can bring it in.
+LIBCARG=-
+if [[ "${HOW:-}" == shadow ]]; then
+    if [[ $CONTAIN -eq 1 ]]; then
+        LIBCARG="$REAL_LIBC"
+        export RE_EMU_SHADOW="$SHADOW_SO"
+    elif [[ -n "$MGUARD" ]]; then
+        # -L: only LD_LIBRARY_PATH brings it in, and the name must be libc.so.0
+        mkdir -p "$STATE/shadow-guard" && put_file "$STATE/shadow/$SHADOW_SO" "$STATE/shadow-guard/libc.so.0"
+        QARGS+=(-E "LD_LIBRARY_PATH=/.re-emu/shadow-guard")
+    else
+        QARGS+=(-E "LD_LIBRARY_PATH=/.re-emu/shadow")
+    fi
+fi
+if [[ "$NETMODE" != host ]]; then
+    # It may bind any port and address in its own namespace: the relay
+    # shifts low ports. Only an address the namespace lacks (a LAN address
+    # other than its own, with --no-lan any) goes to loopback.
+    if [[ $PRELOAD -eq 1 ]]; then
+        q=(); for ((i = 0; i < ${#QARGS[@]}; i++)); do
+            if [[ "${QARGS[i]}" == -E && "${QARGS[i+1]:-}" =~ ^RE_EMU_(BIND|LOWPORT)= ]]; then i=$((i + 1)); continue; fi
+            q+=("${QARGS[i]}")
+        done
+        QARGS=("${q[@]}" -E RE_EMU_LOWPORT=0 -E RE_EMU_BIND=netns)
+    fi
+elif [[ -n "$NETRISK" && $EXPOSE -eq 0 ]]; then
+    info "$NETRISK, sharing this machine's network: its services (if any) listen on"
+    info "  ALL of this machine's interfaces"
+fi
+
+# Every program the firmware starts, through re-emu's library: logged to
+# .re-emu/exec.log (not while fuzzing: AFL makes thousands a second), and
+# checked for the command injection marker; see exec_seen() in
+# re-emu-preload.c. --gdb-exec: the program that waits for gdb.
+INJECT_MARK=reemuinj
+EXECLOG=0
+if [[ $PRELOAD -eq 1 && $CONTAIN -eq 1 ]]; then
+    if [[ $FUZZ -eq 0 && $AFLCHILD -eq 0 ]]; then
+        EXECLOG=1
+        QARGS+=(-E RE_EMU_EXEC_LOG=/.re-emu/exec.log -E RE_EMU_EXEC_JSON=/.re-emu/exec.jsonl)
+        # A fresh log when nothing else from this rootfs is running (their
+        # lines are in it too), or when big.
+        if [[ $NONE_RUNNING -eq 1 || $(stat -c %s "$STATE/exec.log" 2>/dev/null || echo 0) -gt 8000000 ]]; then
+            : >"$STATE/exec.log"
+            : >"$STATE/exec.jsonl"
+        fi
+        : >>"$STATE/exec.log"
+        : >>"$STATE/exec.jsonl"
+        [[ $INJECT -eq 1 ]] && info 'injection check: put reemuinj in any input (a form field, a packet) after ; | & ` or $( and re-emu says if the firmware runs it'
+    fi
+    [[ $INJECT -eq 1 ]] && QARGS+=(-E "RE_EMU_INJECT_MARK=$INJECT_MARK")
+    if [[ -n "$GDB_EXEC" ]]; then
+        QARGS+=(-E "RE_EMU_GDB_EXEC=$GDB_EXEC")
+        rm -f "$STATE/sock/gdb-exec.claim" "$STATE/sock/gdb-exec.sock"
+    fi
+elif [[ -n "$GDB_EXEC" ]]; then
+    die "--gdb-exec needs a contained run with re-emu's library in the firmware"
+fi
+
+# --loaded: each program lists the ELF objects it had code mapped from as it
+# exits (ms_loaded_note() in re-emu-preload.c), for the list at the end.
+if [[ $LOADED -eq 1 ]]; then
+    [[ $PRELOAD -eq 1 && "${HOW:-none}" != none && $CONTAIN -eq 1 ]] \
+        || die "--loaded needs a contained run with re-emu's library in the firmware"
+    : >"$STATE/loaded.jsonl"
+    QARGS+=(-E RE_EMU_LOADED_LOG=/.re-emu/loaded.jsonl)
+fi
+# --fix-unaligned: re-emu's library finishes misaligned loads and stores
+# itself, in its SIGBUS handler (ms_fixup() in re-emu-preload.c), so every
+# program it's in gets it, the ones the firmware starts too, with no
+# debugger. Where the library can't be in the program (statically linked,
+# --no-preload, a loader that ignores it), gdb does it instead, for this
+# program only (re-emu-unaligned.py).
+UA_LIB=0
+if [[ $FIXUA -eq 1 ]]; then
+    [[ "$QARCH" == mips || "$QARCH" == mipsel ]] \
+        || die "--fix-unaligned is for 32-bit MIPS programs; this one is $QARCH"
+    if [[ $PRELOAD -eq 1 && "${HOW:-none}" != none ]]; then
+        UA_LIB=1
+        QARGS+=(-E RE_EMU_FIX_UNALIGNED=1)
+        [[ $AFLCHILD -eq 0 ]] && info "unaligned: misaligned loads and stores are finished as the device's kernel does, by re-emu's library: this program and every one it starts"
+    elif [[ $FUZZ -eq 1 || $AFLCHILD -eq 1 ]]; then
+        die "--fuzz with --fix-unaligned needs re-emu's library in the firmware (gdb can't attach to AFL's QEMU)"
+    fi
+fi
+
+# --proc / --proc-overlay: /proc nodes the firmware reads from
+# .re-emu/proc instead (pr_alt() in re-emu-preload.c): a copy re-emu makes
+# for each run, read-only to the firmware like the rest of .re-emu.
+if [[ ${#PROCS[@]} -gt 0 || -n "$PROC_OVERLAY" ]]; then
+    [[ $PRELOAD -eq 1 && "${HOW:-none}" != none ]] || die "--proc needs re-emu's library in the firmware, which this run doesn't have"
+    rm -rf "$STATE/proc"
+    mkdir -p "$STATE/proc"
+    if [[ -n "$PROC_OVERLAY" ]]; then
+        [[ -d "$PROC_OVERLAY" ]] || die "--proc-overlay $PROC_OVERLAY: no such folder"
+        cp -rL "$PROC_OVERLAY"/. "$STATE/proc/" || die "--proc-overlay: can't copy $PROC_OVERLAY"
+    fi
+    for p in "${PROCS[@]}"; do
+        pp="${p%%=*}" pf="${p#*=}"
+        [[ "$p" == *=* && "$pp" == /proc/?* && "$pp" != *..* ]] || die "--proc $p: /proc/PATH=FILE, e.g. /proc/rtl865x/asicCounter=counter.txt"
+        [[ -f "$pf" && -r "$pf" ]] || die "--proc $p: can't read $pf"
+        mkdir -p "$STATE/proc/$(dirname "${pp#/proc/}")" && cp "$pf" "$STATE/proc/${pp#/proc/}"
+    done
+    QARGS+=(-E RE_EMU_PROC=1)
+    info "proc: $(find "$STATE/proc" -type f | wc -l) node(s) read from .re-emu/proc instead of this machine's /proc"
+fi
+# --client: LAN hosts in its ARP table (clients_up() in re-emu-net.py).
+CLSPEC=-
+if [[ $NOCLIENT -eq 0 && $NOLAN -eq 0 && ( "$NETMODE" == new || "$NETMODE" == fuzz || "$NETMODE" == join ) ]]; then
+    if [[ ${#CLIENTS[@]} -gt 0 ]]; then CLSPEC="$(IFS=,; echo "${CLIENTS[*]}")"
+    elif [[ "$NETMODE" != join ]]; then CLSPEC=default; fi        # a joined one has it already
+fi
+
+# Crash reports (ms_report() in re-emu-preload.c): written by the program
+# itself as it dies, into .re-emu/crash/, the one folder in .re-emu besides
+# sock/ that the firmware may write. Not while fuzzing: AFL keeps crashing
+# inputs itself, and makes thousands of crashes.
+if [[ $PRELOAD -eq 1 && $TRIAGE -eq 1 && $FUZZ -eq 0 && $AFLCHILD -eq 0 ]]; then
+    mkdir -p "$STATE/crash"
+    # when the run started: reports newer than this are its own
+    CRASH_MARK="$(mktemp "${TMPDIR:-/tmp}/re-emu-run.XXXXXX")"
+    QARGS+=(-E RE_EMU_TRIAGE=1)
+    if [[ $CONTAIN -eq 1 ]]; then QARGS+=(-E RE_EMU_CRASH_DIR=/.re-emu/crash); else QARGS+=(-E "RE_EMU_CRASH_DIR=$STATE/crash"); fi
+fi
+
+# The library's settings also go in .re-emu/env, for programs whose
+# environment was cleared (see cfg() in re-emu-preload.c). Under AFL each
+# fuzzing process has its own copy, mounted over it, which also names the
+# fork server.
+ENVFILE="$STATE/env"
+[[ $AFLCHILD -eq 1 ]] && { mkdir -p "$STATE/fuzz"; ENVFILE="$STATE/fuzz/env.$$"; }
+if [[ $PRELOAD -eq 1 ]]; then
+    {
+        for ((i = 0; i < ${#QARGS[@]}; i++)); do
+            if [[ "${QARGS[i]}" == -E && "${QARGS[i+1]:-}" =~ ^(RE_EMU_(BIND|LOWPORT|SHIFT|FLASH_DEV|FLASH_IMG|FLASH_LOG|FUZZ_NET|EXEC_LOG|INJECT_MARK|GDB_EXEC|MALLOC_GUARD|TRIAGE|CRASH_DIR|FIX_UNALIGNED|PROC|EXEC_JSON|LOADED_LOG)|NVRAM_INI|NVRAM_MISSING)= ]]; then
+                printf '%s\n' "${QARGS[i+1]}"
+            fi
+        done
+    } >"$ENVFILE.tmp" && mv -f "$ENVFILE.tmp" "$ENVFILE"
+    : >>"$STATE/env"
+fi
+
+# -- Fuzz: hand over to afl-fuzz ---------------------------------------------------
+# AFL++ starts what it thinks is its QEMU, "afl-qemu-trace", found through
+# AFL_PATH. Here that's a small wrapper that comes back into re-emu
+# (--afl-child) with the same box-shaping options, so every run AFL makes
+# happens inside the box, under AFL's real QEMU. The fork server AFL talks
+# to is inherited through all of that, so it starts once, not per input.
+if [[ $FUZZ -eq 1 ]]; then
+    AFL_FUZZ="$AFL_DIR/src/afl-fuzz"
+    [[ -x "$AFL_FUZZ" ]] || AFL_FUZZ="$(command -v afl-fuzz || true)"
+    [[ -n "$AFL_FUZZ" && -x "$AFL_FUZZ" ]] || die "no afl-fuzz: build it once with  re-emu --build-afl $QARCH"
+    mkdir -p "$STATE/fuzz/bin"
+    : >"$STATE/fuzz/input"
+    W="$STATE/fuzz/bin/afl-qemu-trace"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf '# re-emu --fuzz: AFL++ runs this as its QEMU. AFL passes "--", the\n'
+        printf '# target and its arguments; this runs them inside the box instead.\n'
+        printf 'shift 2\nargs=()\nfor a in "$@"; do\n'
+        printf '    [[ "$a" == %q/* ]] && a="${a#%q}"\n' "$ROOTFS" "$ROOTFS"
+        # afl-fuzz leaves @@ as it is here: the input file, as the program sees it.
+        printf '    a="${a//@@//.re-emu/fuzz/input}"\n'
+        printf '    args+=("$a")\ndone\n'
+        printf 'exec %q' "$(readlink -f "$0")"
+        [[ ${#PASS[@]} -gt 0 ]] && printf ' %q' "${PASS[@]}"
+        printf ' --afl-child %q %q "${args[@]}"\n' "$ROOTFS" "$BIN_GUEST"
+    } >"$W.tmp" && chmod 755 "$W.tmp" && mv -f "$W.tmp" "$W"
+    AFLARGS=(-Q -i "$FZ_IN" -o "$FZ_OUT")
+    # Command injection: tokens that put the marker where a shell runs a
+    # command, plain and URL-encoded. A run that does gets aborted by the
+    # library, so AFL keeps the input as a crash.
+    if [[ $INJECT -eq 1 && $PRELOAD -eq 1 ]]; then
+        D="$STATE/fuzz/inject.dict"
+        dict_esc() { local t="${1//\\/\\\\}"; t="${t//\"/\\\"}"; t="${t//$'\n'/\\x0a}"; printf '"%s"\n' "$t"; }
+        m="$INJECT_MARK"
+        {
+            for t in ";$m;" "|$m" "&&$m" "\$($m)" "\`$m\`" $'\n'"$m"$'\n' "%3b$m%3b" "%7c$m" \
+                     "%0a$m%0a" "%24%28$m%29" "%60$m%60" "';$m;'" "\";$m;\""; do
+                dict_esc "$t"
+            done
+        } >"$D"
+        AFLARGS+=(-x "$D")
+        info "command injection: AFL gets tokens running \"$INJECT_MARK\" as a command ($D);"
+        info "  inputs that make the firmware run it are saved as crashes (--no-inject: off)"
+    fi
+    uses_file=0
+    for a in "$@"; do [[ "$a" == *@@* ]] && uses_file=1; done
+    # The input file lives in .re-emu, which the program sees as /.re-emu.
+    [[ $uses_file -eq 1 ]] && AFLARGS+=(-f "$STATE/fuzz/input")
+    export AFL_PATH="$STATE/fuzz/bin"
+    export AFL_SKIP_CPUFREQ=1
+    # Ubuntu pipes core dumps to apport; AFL refuses that unless told it's fine.
+    [[ "$(cat /proc/sys/kernel/core_pattern 2>/dev/null)" == '|'* ]] && export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1
+    if [[ -n "$FZ_NET" ]]; then
+        info "fuzzing $BIN_GUEST: each input arrives as one $([[ $FZ_NET == udp:* ]] && echo datagram || echo connection) on port ${FZ_NET#*:}"
+    elif [[ $uses_file -eq 1 ]]; then
+        info "fuzzing $BIN_GUEST: each input is the file @@ (/.re-emu/fuzz/input inside)"
+    else
+        info "fuzzing $BIN_GUEST: each input on its stdin"
+    fi
+    info "starting afl-fuzz (QEMU mode); findings in $FZ_OUT"
+    exec "$AFL_FUZZ" "${AFLARGS[@]}" "${AFL_EXTRA[@]}" -- "$BIN_HOST" "$@"
+fi
+
+# -- Run -----------------------------------------------------------------------
+RELAY=""
+if [[ -n "$PORT" ]]; then
+    # QEMU's own -g PORT listens on every interface: anyone on the network
+    # could attach and run code. So QEMU gets a Unix socket in .re-emu/, and
+    # a small relay offers it on 127.0.0.1:PORT only, for one connection.
+    mkdir -p "$STATE/sock"
+    rm -f "$STATE/sock/gdb.sock"
+    python3 -I - "$PORT" "$STATE" <<'PY' &
+import os, socket, sys, threading, time
+port, state = int(sys.argv[1]), sys.argv[2]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    srv.bind(("127.0.0.1", port))
+except OSError as e:
+    print(f"re-emu: can't listen on 127.0.0.1:{port}: {e.strerror}", file=sys.stderr)
+    sys.exit(1)
+srv.listen(1)
+conn, _ = srv.accept()
+srv.close()
+os.chdir(os.path.join(state, "sock"))   # relative: dodges the 108-byte socket path limit
+open("gdb.connected", "w").close()      # re-emu leaves a connected relay running
+up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+for _ in range(100):
+    try:
+        up.connect("gdb.sock")
+        break
+    except OSError:
+        time.sleep(0.1)
+else:
+    sys.exit(1)
+def pump(a, b):
+    try:
+        while (d := a.recv(65536)):
+            b.sendall(d)
+    except OSError:
+        pass
+    for s in (a, b):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+t = threading.Thread(target=pump, args=(up, conn), daemon=True)
+t.start()
+pump(conn, up)
+t.join(1)
+try:
+    os.unlink("gdb.connected")
+except OSError:
+    pass
+PY
+    RELAY=$!
+    sleep 0.3
+    kill -0 "$RELAY" 2>/dev/null || die "the debugger relay didn't start (port $PORT in use?)"
+    if [[ $CONTAIN -eq 1 ]]; then QARGS+=(-g /.re-emu/sock/gdb.sock); else QARGS+=(-g "$STATE/sock/gdb.sock"); fi
+    info "waiting for a debugger on 127.0.0.1:$PORT. In another terminal:"
+    # gdb splits the "file" command's argument at spaces unless it is quoted
+    BIN_GDB="$BIN_HOST"
+    [[ "$BIN_HOST" == *[[:space:]]* ]] && BIN_GDB="\"$BIN_HOST\""
+    # --follow-fork: what gdb does at a fork (QEMU's stub reports forks to
+    # it; gdb keeps one process, and the other runs on without a debugger).
+    FF=""
+    [[ -n "$FOLLOW" ]] && FF=" -ex 'set follow-fork-mode $FOLLOW' -ex 'set detach-on-fork on'"
+    [[ $UA_LIB -eq 1 ]] && FF+=" -ex 'handle SIGBUS nostop noprint pass'"
+    if [[ -n "$FOLLOW" ]]; then
+        info "    gdb-multiarch -ex 'set sysroot $ROOTFS' -ex 'file $BIN_GDB' -ex 'target remote 127.0.0.1:$PORT'$FF"
+        info "  (--follow-fork=$FOLLOW: at each fork gdb goes with the $FOLLOW, through fork, vfork and"
+        info "  a daemon's double fork; 'set follow-fork-mode parent' at its prompt stops following)"
+        [[ $UA_LIB -eq 1 ]] && info "  (--fix-unaligned: the SIGBUS line leaves misaligned accesses to re-emu's library)"
+    elif [[ $UA_LIB -eq 1 ]]; then
+        info "    gdb-multiarch -ex 'set sysroot $ROOTFS' -ex 'file $BIN_GDB' -ex 'target remote 127.0.0.1:$PORT' \\"
+        info "        -ex 'handle SIGBUS nostop noprint pass'"
+        info "  (--fix-unaligned: each misaligned access is a SIGBUS that re-emu's library then"
+        info "  finishes; that last command keeps gdb from stopping on every one)"
+    elif [[ $FIXUA -eq 1 ]]; then
+        # QEMU takes one debugger: yours, which also does the fix-ups.
+        info "    gdb-multiarch -ex 'set sysroot $ROOTFS' -ex 'file $BIN_GDB' -ex 'target remote 127.0.0.1:$PORT' \\"
+        info "        -ex 'source $UNALIGNED' -ex 'python arm()'"
+        info "  (--fix-unaligned with -g: your gdb finishes misaligned accesses; with re-attach,"
+        info "  type those last two commands at its prompt)"
+    elif command -v re-attach >/dev/null 2>&1; then
+        info "    re-attach '$BIN_HOST' $PORT '$ROOTFS'"
+    else
+        info "    gdb-multiarch -ex 'set sysroot $ROOTFS' -ex 'file $BIN_GDB' -ex 'target remote 127.0.0.1:$PORT'"
+    fi
+fi
+# --gdb-exec: the program waits on .re-emu/sock/gdb-exec.sock once it
+# starts (see gdb_exec() in re-emu-preload.c); a relay offers that on
+# 127.0.0.1:PORT, and says what to type when it's there.
+if [[ -n "$CHILD_PORT" ]]; then
+    mkdir -p "$STATE/sock"
+    python3 -I - "$CHILD_PORT" "$STATE" "$ROOTFS" "$(command -v re-attach || true)" <<'PY' &
+import os, socket, sys, threading, time
+port, state, root, reattach = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    srv.bind(("127.0.0.1", port))
+except OSError as e:
+    print(f"re-emu: can't listen on 127.0.0.1:{port}: {e.strerror}", file=sys.stderr)
+    sys.exit(1)
+srv.listen(1)
+os.chdir(os.path.join(state, "sock"))   # relative: dodges the 108-byte socket path limit
+while not os.path.exists("gdb-exec.sock"):
+    time.sleep(0.2)
+try:
+    exe = open("gdb-exec.claim").read().strip()
+except OSError:
+    exe = "?"
+def say(m):
+    print("[re-emu] " + m, file=sys.stderr, flush=True)
+say(f"{exe} is waiting for a debugger on 127.0.0.1:{port}. In another terminal:")
+if reattach:
+    say(f"    re-attach '{root}{exe}' {port} '{root}'")
+else:
+    prog = root + exe
+    if any(c.isspace() for c in prog):      # gdb splits "file"'s argument at spaces unless quoted
+        prog = '"' + prog + '"'
+    say(f"    gdb-multiarch -ex 'set sysroot {root}' -ex 'file {prog}' -ex 'target remote 127.0.0.1:{port}'")
+conn, _ = srv.accept()
+srv.close()
+open("gdb.connected", "w").close()
+up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    up.connect("gdb-exec.sock")
+except OSError:
+    sys.exit(1)
+def pump(a, b):
+    try:
+        while (d := a.recv(65536)):
+            b.sendall(d)
+    except OSError:
+        pass
+    for s in (a, b):
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+t = threading.Thread(target=pump, args=(up, conn), daemon=True)
+t.start()
+pump(conn, up)
+t.join(1)
+PY
+    RELAY=$!
+    sleep 0.3
+    kill -0 "$RELAY" 2>/dev/null || die "the debugger relay didn't start (port $CHILD_PORT in use?)"
+    info "--gdb-exec: the first program called $GDB_EXEC the firmware starts will wait for"
+    info "  a debugger on 127.0.0.1:$CHILD_PORT; re-emu says when (later ones run as usual)"
+fi
+# --fix-unaligned without the library: QEMU waits on a Unix socket in
+# .re-emu/sock, and gdb-multiarch attaches with re-emu-unaligned.py, which
+# finishes each misaligned load or store the way a MIPS router's kernel
+# would, for this program only.
+UA_GDB=""
+if [[ $FIXUA -eq 1 && $UA_LIB -eq 0 && -n "$PORT" ]]; then
+    [[ -r "$UNALIGNED" ]] || die "missing $UNALIGNED: run the re-emu installer again"
+elif [[ $FIXUA -eq 1 && $UA_LIB -eq 0 ]]; then
+    command -v gdb-multiarch >/dev/null 2>&1 || die "--fix-unaligned needs gdb-multiarch (sudo apt install gdb-multiarch)"
+    [[ -r "$UNALIGNED" ]] || die "missing $UNALIGNED: run the re-emu installer again"
+    mkdir -p "$STATE/sock"
+    rm -f "$STATE/sock/unaligned.sock" "$STATE/unaligned.log"
+    if [[ $CONTAIN -eq 1 ]]; then QARGS+=(-g /.re-emu/sock/unaligned.sock); else QARGS+=(-g "$STATE/sock/unaligned.sock"); fi
+    [[ "$QARCH" == mipsel ]] && ua_endian=little || ua_endian=big
+    # Its own session: Ctrl-C reaches the program, not gdb. Relative socket
+    # path: dodges the 108-byte limit on socket paths.
+    (
+        cd "$STATE/sock" || exit 1
+        for _ in $(seq 100); do [[ -S unaligned.sock ]] && break; sleep 0.1; done
+        exec setsid gdb-multiarch -nx -q --batch \
+            -ex 'set architecture mips' -ex "set endian $ua_endian" \
+            -ex "set sysroot $(printf %q "$ROOTFS")" -ex "file $(printf %q "$BIN_HOST")" \
+            -ex "target remote | python3 -I $(printf %q "$UNALIGNED") --pipe unaligned.sock" \
+            -ex "source $UNALIGNED" -ex 'python run()'
+    ) </dev/null >"$STATE/unaligned.log" 2>&1 &
+    UA_GDB=$!
+    info "unaligned: re-emu's library isn't in this program, so gdb finishes misaligned accesses: this program only, not ones it starts"
+fi
+# No core files: QEMU writes the program's core dump into its working
+# directory, which is inside the rootfs.
+ulimit -c 0
+# Some firmware loaders are built without LD_PRELOAD support (TP-Link's
+# Realtek uClibc) and skip the library without a word: then nothing keeps
+# its services on loopback. Say so, loudly, once it has had time to load.
+preload_missing() {
+    if [[ "$NETMODE" != host ]]; then
+        # Its network is its own namespace either way: only NVRAM is lost.
+        if [[ $NVRAM -eq 1 ]]; then
+            info "the preload library did not load (this firmware's loader ignores LD_PRELOAD):"
+            info "  no NVRAM answers. Its network is still its own."
+        fi
+        return 0
+    fi
+    info "WARNING: the preload library did not load: this firmware's loader ignores"
+    info "  LD_PRELOAD. bind() is NOT kept on 127.0.0.1, so services listen where the"
+    info "  program asks (0.0.0.0 is your whole network), ports below $low fail, and"
+    info "  NVRAM answers are off. Stop it if that matters: re-emu --stop '$ROOTFS_NAMED'"
+}
+WATCH=""
+# Port mappings as the relay makes them, while this run lasts. Short sleeps:
+# once killed, nothing is left holding this terminal or a pipe open.
+show_ports() {
+    local seen=" " p a
+    while kill -0 "$1" 2>/dev/null; do
+        if [[ -r "$STATE/sock/ports" ]]; then
+            while read -r p a; do
+                [[ "$seen" == *" $p "* ]] && continue
+                info "port $p in the firmware -> $a"; seen+="$p "
+            done <"$STATE/sock/ports"
+        fi
+        sleep 0.2
+    done
+}
+PORTS_WATCH=""
+if [[ "$NETMODE" == new || "$NETMODE" == join ]]; then
+    show_ports $$ &
+    PORTS_WATCH=$!
+fi
+# What the run changed (--no-diff: not). The folders a run's writes land in,
+# as LABEL<tab>FOLDER: its /tmp and /var where re-emu provides them, and the
+# rootfs's own /etc/config. Only real folders inside the rootfs: /var is
+# often a link to /tmp, which out here would be this machine's /tmp.
+# Is that folder of the image one the device mounts over at boot: empty, or
+# only a few small placeholder files? The same test as boot_mount_dir in
+# re-emu-nvram.py (which makes and seeds re-emu's own) and as the mounts in
+# the box below: keep the three in step.
+boot_mount_dir() {
+    [[ -z "$(find "$1" -mindepth 1 \( ! -type f -o -size +65536c \) -print -quit)" ]] \
+        && [[ $(find "$1" -mindepth 1 -maxdepth 1 -printf x | wc -c) -le 16 ]]
+}
+diff_dirs() {
+    local d at ec
+    for d in tmp var; do
+        if [[ $d == tmp ]]; then at="$TMP_AT"; else at="$VAR_AT"; fi
+        if [[ -d "$ROOTFS/$d" && ! -L "$ROOTFS/$d" && -d "$STATE/$at" && ! -L "$STATE/$at" ]] \
+                && boot_mount_dir "$ROOTFS/$d"; then
+            printf '/%s\t%s\n' "$d" "$STATE/$at"
+        fi
+    done
+    if [[ "$EC_AT" != - && -d "$STATE/$EC_AT" && ! -L "$STATE/$EC_AT" ]]; then
+        printf '/etc/config\t%s\n' "$STATE/$EC_AT"            # --from-snapshot's copy
+        return 0
+    fi
+    ec="$(realpath -e "$ROOTFS/etc/config" 2>/dev/null)" || ec=""
+    [[ -n "$ec" && -d "$ec" && "$ec" == "$ROOTFS"/* && "$ec" != "$STATE"/* ]] && printf '/etc/config\t%s\n' "$ec"
+    return 0
+}
+# PATH<tab>TYPE<tab>SIZE<tab>MTIME for everything in them (find, no links followed)
+diff_snap() {
+    local label dir
+    while IFS=$'\t' read -r label dir; do
+        find "$dir" -mindepth 1 -printf "$label/%P\t%y\t%s\t%T@\n" 2>/dev/null
+    done < <(diff_dirs)
+}
+diff_report() {
+    local after lines n ec label dir what path type size rel
+    after="$(mktemp "${TMPDIR:-/tmp}/re-emu-diff.XXXXXX")"
+    lines="$(mktemp "${TMPDIR:-/tmp}/re-emu-diff.XXXXXX")"
+    diff_snap >"$after"
+    ec="$(diff_dirs | awk -F'\t' '$1 == "/etc/config" { print $2 }')"
+    {
+        awk -F'\t' 'NR == FNR { t[$1] = $2; sz[$1] = $3; mt[$1] = $4; next }
+            { seen[$1] = 1
+              if (!($1 in t)) print "created\t" $1 "\t" $2 "\t" $3
+              else if ($2 == "f" && (sz[$1] != $3 || mt[$1] != $4)) print "changed\t" $1 "\t" $2 "\t" $3 }
+            END { for (k in t) if (!(k in seen)) print "deleted\t" k "\t" t[k] "\t" sz[k] }' "$DIFF_BEFORE" "$after"
+        # Elsewhere in the rootfs: only folders whose own time moved (an entry
+        # was made or removed) are looked into, so this doesn't stat every file.
+        find "$ROOTFS" -mindepth 1 \( -path "$STATE" -o -path "$ROOTFS/proc" -o -path "$ROOTFS/sys" \
+                -o -path "$ROOTFS/dev" ${ec:+-o -path "$ec"} \) -prune -o -type d -newer "$DIFF_MARK" -print 2>/dev/null \
+            | while IFS= read -r dir; do
+                rel="${dir#"$ROOTFS"/}"; rel="${rel//\\/\\\\}"; rel="${rel//%/%%}"     # literal in -printf
+                find "$dir" -mindepth 1 -maxdepth 1 ! -type d -newer "$DIFF_MARK" -printf "written\t/$rel/%f\t%y\t%s\n" 2>/dev/null
+            done
+    } | sed 's|\t//|\t/|' | sort -t $'\t' -k2,2 >"$lines"
+    n=$(wc -l <"$lines")
+    if [[ $n -eq 0 ]]; then
+        info "files: this run changed nothing in /tmp, /var or /etc/config"
+    else
+        info "files this run changed$([[ ${#left[@]} -gt 0 ]] && echo " (so far: what it left running may change more)"):"
+        head -n 20 "$lines" | while IFS=$'\t' read -r what path type size; do
+            case "$type" in
+                d) path="$path/"; size="" ;;
+                l) size=" (a link)" ;;
+                s) size=" (a socket)" ;;
+                p) size=" (a pipe)" ;;
+                *) size=" ($size bytes)" ;;
+            esac
+            [[ "$what" == deleted && "$type" != d ]] && size=""
+            # written: made or changed, outside the folders noted before the run
+            info "  $(printf '%-8s' "$what") $path$size"
+        done
+        [[ $n -gt 20 ]] && info "  ... and $((n - 20)) more (--no-diff to leave this out)"
+    fi
+    rm -f "$after" "$lines"
+}
+# Programs the firmware starts, as the library logs them: a command injection
+# always, every program with --show-exec.
+show_exec() {
+    local n="$2" l
+    while kill -0 "$1" 2>/dev/null; do
+        while IFS= read -r l; do
+            n=$((n + 1))
+            if [[ "$l" == '!! '* ]]; then
+                info "COMMAND INJECTION: the firmware ran \"$INJECT_MARK\" as a command: ${l#!! }"
+            elif [[ $SHOWEXEC -eq 1 ]]; then
+                info "exec: ${l#!  }"
+            fi
+        done < <(tail -n +$((n + 1)) "$STATE/exec.log" 2>/dev/null)
+        sleep 0.2
+    done
+}
+EXEC_WATCH="" EXEC_FROM=0
+if [[ $EXECLOG -eq 1 ]]; then
+    EXEC_FROM=$(wc -l <"$STATE/exec.log")
+    show_exec $$ "$EXEC_FROM" &
+    EXEC_WATCH=$!
+fi
+if [[ $AFLCHILD -eq 0 && $CONTAIN -eq 1 && $PRELOAD -eq 1 && -n "${LOADED_MARK:-}" ]]; then
+    rm -f "$LOADED_MARK"
+    if [[ -z "$PORT" ]]; then
+        # Short sleeps: once killed, nothing is left holding stderr open.
+        (
+            for _ in $(seq $(( FIXUA ? 100 : 30 ))); do
+                [[ -e "$LOADED_MARK" ]] && exit 0
+                sleep 0.1
+            done
+            preload_missing
+        ) &
+        WATCH=$!
+    fi
+fi
+# /tmp and /var: made before the run (see mkdirs in re-emu-nvram.py), and
+# what's in them noted, for the list of changes at exit.
+[[ $CONTAIN -eq 1 && $FUZZ -eq 0 && $AFLCHILD -eq 0 ]] || DIFF=0
+if [[ $CONTAIN -eq 1 ]]; then
+    if [[ -r "$NVHELPER" ]]; then
+        python3 -I "$NVHELPER" mkdirs "$ROOTFS" --tmp "$TMP_AT" --var "$VAR_AT" 2>/dev/null \
+            || info "couldn't make the firmware's /tmp and /var folders (re-emu-nvram.py mkdirs failed): programs may miss /var/run and the like"
+    fi
+    if [[ $AFLCHILD -eq 0 && ( $FRESH_TMP -eq 1 || $FRESH_VAR -eq 1 ) ]]; then
+        for t in tmp var; do
+            [[ $t == tmp ]] && { [[ $FRESH_TMP -eq 1 ]] || continue; at="$TMP_AT"; } || { [[ $FRESH_VAR -eq 1 ]] || continue; at="$VAR_AT"; }
+            if [[ -d "$STATE/$at" ]]; then
+                info "fresh /$t for this run (kept in .re-emu/${at%/*} until the next run)"
+            else
+                info "--fresh-$t: this firmware's /$t isn't one re-emu provides (it's in the image, or a link), so it's as it was"
+            fi
+        done
+    fi
+fi
+if [[ $DIFF -eq 1 ]]; then
+    DIFF_BEFORE="$(mktemp "${TMPDIR:-/tmp}/re-emu-diff.XXXXXX")"
+    DIFF_MARK="$(mktemp "${TMPDIR:-/tmp}/re-emu-mark.XXXXXX")"
+    diff_snap >"$DIFF_BEFORE"
+fi
+# Ctrl-C is for the program. It reaches re-emu too, and bash would die with
+# the program before saying what the run did (the NVRAM keys it missed, the
+# files it changed, what is still running): so until the program has ended,
+# re-emu only notes it.
+trap : INT
+set +e
+# The braces send bash's own "Segmentation fault ... <whole command>" notice
+# to /dev/null; the program's stderr goes to the real stderr (fd 3). The
+# crash is reported plainly below instead.
+{
+if [[ $CONTAIN -eq 1 ]]; then
+    # In a new user + mount namespace: QEMU bind-mounted into the rootfs (it's
+    # static, so it needs nothing else from here), a small /dev of its own,
+    # this machine's /proc and /sys where the firmware has those folders, and a writable /tmp
+    # that lasts between runs (see below). Then the rootfs becomes / and QEMU
+    # starts the program.
+    #
+    # /tmp and /var: routers mount them at boot (or link /var into /tmp), so
+    # in an extracted image they're empty and programs fail on their PID
+    # files. One that's empty, or holds only a few small placeholder files
+    # (TP-Link ships /tmp/is_online), becomes <rootfs>/.re-emu/tmp or
+    # .re-emu/var, seeded with those files and kept
+    # between runs and shared by every re-emu run on this rootfs, so daemons
+    # started separately find each other's sockets and PID files. Remove
+    # those folders to start clean.
+    mkdir -p "$STATE/sock"
+    : >"$STATE/qemu"
+    # The firmware writes to /dev/console all the time (boot scripts' "echo
+    # ... > /dev/console", TP-Link's Lua printf), and this machine's console
+    # is root-only, so those writes fail and some programs die on it. Give it
+    # your terminal when re-emu runs in one, or else .re-emu/console.log.
+    # (fd 3 of this shell: the real stderr. Inside these braces fd 2 is
+    # /dev/null, and /proc/self here would be readlink itself.)
+    CONSOLE="$(readlink "/proc/$$/fd/3" 2>/dev/null || true)"
+    if [[ "$CONSOLE" != /dev/pts/* || ! -w "$CONSOLE" ]]; then
+        CONSOLE="$STATE/console.log"
+        [[ -L "$CONSOLE" ]] && rm -f "$CONSOLE"
+        : >>"$CONSOLE"
+    fi
+    # Its own network: the first run on a rootfs makes a network namespace
+    # (only loopback, any port bindable, nothing in or out) and starts the
+    # inner relay there; later runs join it, so separately started daemons
+    # reach each other as on the device. See re-emu-net.py.
+    # System V IPC (semaphores, shared memory, message queues) of its own
+    # too: firmware makes them by fixed keys and never removes them, so
+    # they'd collect on this machine and meet the next run's. Joined like the
+    # network, so daemons started one by one share them as on the device.
+    # Not while fuzzing: AFL++ hands its coverage map to the program as a
+    # System V shared memory segment of this machine's, which a run with IPC
+    # of its own can't attach (AFL then says "Fork server handshake failed").
+    NSCMD=(unshare --user --map-root-user --mount --ipc)
+    [[ "$NETMODE" == fuzz ]] && NSCMD=(unshare --user --map-root-user --mount)
+    if [[ "$NETMODE" == join ]]; then
+        NSCMD=(nsenter --target "$NET_PID" --user --net --ipc --preserve-credentials -- unshare --mount)
+    elif [[ "$NETMODE" == new || "$NETMODE" == fuzz ]]; then
+        NSCMD+=(--net)
+    fi
+    "${NSCMD[@]}" -- /bin/sh -c '
+        r=$1 q=$2 w=$3 c=$4 n=$5 j=$6 fl=$7 lc=$8 fz=$9 na=${10} lan=${11} ef=${12} ta=${13} va=${14} cl=${15} ec=${16}; shift 16
+        # Loaders that ignore LD_PRELOAD: re-emu stand-in in place of libc.
+        if [ "$lc" != - ]; then
+            mount --bind "$r/.re-emu/shadow/${RE_EMU_SHADOW:-libc.so.0}" "$r$lc" || exit 125
+        fi
+        if [ "$j" = new ] || [ "$j" = fuzz ]; then
+            python3 -I "$n" up "$lan" "$r/.re-emu/sock" || exit 125   # loopback and the LAN up
+        fi
+        # LAN clients: in its ARP table, and where relayed requests come from.
+        if [ "$cl" != - ]; then
+            python3 -I "$n" clients "$cl" "$r/.re-emu/sock"
+        fi
+        if [ "$j" = new ]; then
+            # The relay that offers its listening ports.
+            setsid python3 -I "$n" inner "$r/.re-emu" </dev/null >>"$r/.re-emu/net.log" 2>&1 &
+        fi
+        # /tmp and /var are mount points the device fills at boot:
+        # re-emu-nvram.py mkdirs has made ours (for an empty one, or one
+        # with only small placeholder files: no folders, no links), with
+        # var/run, var/log and the folders its programs name, without
+        # following any links.
+        # Kept in .re-emu/tmp and .re-emu/var, or with --fresh-tmp/--fresh-var
+        # a folder for this run alone (ta, va).
+        for d in tmp var; do
+            if [ $d = tmp ]; then at=$ta; else at=$va; fi
+            if [ -d "$r/$d" ] && [ ! -L "$r/$d" ] \
+               && [ -z "$(find "$r/$d" -mindepth 1 \( ! -type f -o -size +65536c \) -print -quit)" ] \
+               && [ "$(find "$r/$d" -mindepth 1 -maxdepth 1 -printf x | wc -c)" -le 16 ] \
+               && [ -d "$r/.re-emu/$at" ] && [ ! -L "$r/.re-emu/$at" ]; then
+                mount --bind "$r/.re-emu/$at" "$r/$d"
+            fi
+        done
+        # --from-snapshot: its copy of /etc/config over the image folder
+        if [ "$ec" != - ] && [ -d "$r/etc/config" ] && [ ! -L "$r/etc/config" ] && [ ! -L "$r/etc" ] \
+           && [ -d "$r/.re-emu/$ec" ] && [ ! -L "$r/.re-emu/$ec" ]; then
+            mount --bind "$r/.re-emu/$ec" "$r/etc/config"
+        fi
+        mount --bind "$q" "$r/.re-emu/qemu" || exit 125
+        for f in nvram.missing sock console.log flash.bin exec.log exec.jsonl boot.log crash loaded.jsonl; do
+            [ -e "$r/.re-emu/$f" ] && [ ! -L "$r/.re-emu/$f" ] && mount --bind "$r/.re-emu/$f" "$r/.re-emu/$f"
+        done
+        # Under AFL: the settings of this fuzzing process alone, naming the
+        # fork server (this process, once it is QEMU) for programs started
+        # with an empty environment.
+        if [ "$j" = fuzz ] && [ "$ef" != "$r/.re-emu/env" ] && [ -f "$ef" ]; then
+            printf "RE_EMU_FZ_TOP=%s\nRE_EMU_FZ_FORKSRV=1\n" $$ >>"$ef"
+            mount --bind "$ef" "$r/.re-emu/env" || exit 125
+        fi
+        # Then .re-emu itself read-only to the firmware: re-emu writes there
+        # from outside with your permissions, so the firmware must not be
+        # able to plant links in it. --rbind carries the mounts above (QEMU,
+        # the missing-keys log, the debugger socket folder) along writable;
+        # only the folder itself becomes read-only.
+        mount --rbind "$r/.re-emu" "$r/.re-emu" && mount -o remount,bind,ro "$r/.re-emu" || exit 125
+        # /dev: a small one of its own, not the one on this machine. Firmware
+        # upgrade and flash tools open /dev/mtdN (a laptop BIOS flash is one),
+        # so only harmless devices are passed in, as bubblewrap --dev does.
+        if [ -d "$r/dev" ] && [ ! -L "$r/dev" ] && mount -t tmpfs -o mode=755,size=1m re-emu-dev "$r/dev"; then
+            for n in null zero full random urandom tty; do
+                : >"$r/dev/$n" && mount --bind "/dev/$n" "$r/dev/$n"
+            done
+            mkdir "$r/dev/pts" "$r/dev/shm"
+            # Terminals of its own, not the ones on this machine: /dev/pts
+            # here holds every terminal you have open, and they are yours, so
+            # the firmware (you, underneath) could read and type into them. A
+            # new instance starts empty; what the firmware opens (telnetd,
+            # dropbear logins) appears only there. Your terminal is still its
+            # console, below. Only where the kernel refuses a new instance:
+            # the ones on this machine, as before.
+            { mount -t devpts -o newinstance,ptmxmode=0666,mode=620 re-emu-pts "$r/dev/pts" \
+                || mount --rbind /dev/pts "$r/dev/pts"; } && ln -s pts/ptmx "$r/dev/ptmx"
+            mount -t tmpfs -o mode=1777,size=16m shm "$r/dev/shm"
+            ln -s /proc/self/fd "$r/dev/fd"
+            ln -s /proc/self/fd/0 "$r/dev/stdin"
+            ln -s /proc/self/fd/1 "$r/dev/stdout"
+            ln -s /proc/self/fd/2 "$r/dev/stderr"
+            # The firmware writes to /dev/console all the time, and the one
+            # on this machine is root-only: it gets your terminal or console.log.
+            [ -e "$c" ] && : >"$r/dev/console" && mount --bind "$c" "$r/dev/console"
+            # --flash: the device is a small file holding the capability word
+            # the firmware reads first; re-emu library answers its ioctls.
+            if [ "$fl" != - ]; then
+                mkdir -p "$r$(dirname "$fl")" && printf "\000\040\040\000" >"$r$fl"
+            fi
+        fi 2>/dev/null
+        [ -d "$r/proc" ] && [ ! -L "$r/proc" ] && mount --rbind /proc "$r/proc" 2>/dev/null
+        # /sys of its own network namespace when it has one (its interfaces,
+        # not this machine): otherwise this machine.
+        if [ -d "$r/sys" ] && [ ! -L "$r/sys" ]; then
+            { [ "$j" != host ] && mount -t sysfs sysfs "$r/sys"; } 2>/dev/null || mount --rbind /sys "$r/sys" 2>/dev/null
+        fi
+        # ... and the flash partitions of this machine are not listed to it.
+        [ -e "$r/proc/mtd" ] && mount --bind /dev/null "$r/proc/mtd" 2>/dev/null
+        # --fuzz-net: this process, as QEMU (exec keeps the process), is the
+        # first of the run. The library ends a run by stopping every QEMU
+        # process in these namespaces started after it. Under AFL it is
+        # the fork server, and each run is a child of it.
+        # The program re-emu starts (for --gdb-exec, which is for later ones).
+        export RE_EMU_MAIN=$$
+        if [ "$fz" != - ] || [ "$j" = fuzz ]; then
+            export RE_EMU_FZ_TOP=$$
+            [ "$j" = fuzz ] && export RE_EMU_FZ_FORKSRV=1
+        fi
+        # --no-aslr: the same addresses every run, for this program and every
+        # one it starts (the setting is inherited).
+        if [ "$na" = 1 ]; then
+            exec setarch "$(uname -m)" -R unshare --root="$r" --wd="$w" /.re-emu/qemu "$@"
+        fi
+        exec unshare --root="$r" --wd="$w" /.re-emu/qemu "$@"
+    ' re-emu "$ROOTFS" "$QEMU_PATH" "$WD" "$CONSOLE" "$NETHELPER" "$NETMODE" "$FLASHARG" "$LIBCARG" "${FZ_NET:--}" "$NOASLR" "${LANSPEC:--}" "$ENVFILE" "$TMP_AT" "$VAR_AT" "$CLSPEC" "$EC_AT" "${QARGS[@]}" -0 "$ARGV0" "$BIN_GUEST" "$@" 2>&3 3>&-
+    rc=$?
+else
+    cd "$ROOTFS$WD"
+    NA=(); [[ $NOASLR -eq 1 ]] && NA=(setarch "$(uname -m)" -R)
+    "${NA[@]}" "$QEMU" -L "$ROOTFS" "${QARGS[@]}" -0 "$ARGV0" "$BIN_HOST" "$@" 2>&3 3>&-
+    rc=$?
+fi
+} 3>&2 2>/dev/null
+set -e
+trap - INT
+[[ -n "$NET_HOLD" ]] && { kill "$NET_HOLD" 2>/dev/null || true; NET_HOLD=""; }
+# Under AFL: nothing to report or tidy; the exit status is AFL's to read.
+[[ $AFLCHILD -eq 1 ]] && { rm -f "$ENVFILE"; exit "$rc"; }
+if [[ "$UPX" == upx && $rc -eq 127 ]]; then
+    info "the UPX stub exits 127 when the unpacked program's loader is missing:"
+    info "check this rootfs has /lib (a full root filesystem, not one partition)"
+fi
+[[ -n "$PORTS_WATCH" ]] && { kill "$PORTS_WATCH" 2>/dev/null || true; }
+if [[ -n "$EXEC_WATCH" ]]; then
+    sleep 0.3; kill "$EXEC_WATCH" 2>/dev/null || true
+    ninj=$(tail -n +$((EXEC_FROM + 1)) "$STATE/exec.log" 2>/dev/null | grep -c '^!! ' || true)
+    nexec=$(tail -n +$((EXEC_FROM + 1)) "$STATE/exec.log" 2>/dev/null | wc -l)
+    if [[ "${ninj:-0}" -gt 0 ]]; then
+        info "$ninj command injection(s) this run: lines starting !! in ${STATE/#$HOME/\~}/exec.log"
+    fi
+    [[ $SHOWEXEC -eq 0 && "${nexec:-0}" -gt 1 ]] && info "$nexec programs ran (--show-exec to see them; all are in .re-emu/exec.log)"
+fi
+mapfile -t left < <(procs_of "$ROOTFS")
+[[ ${#left[@]} -eq 0 ]] && { tidy_rootfs "$ROOTFS" >/dev/null 2>&1 || true; }
+if [[ ${#left[@]} -gt 0 && "$NETMODE" != host ]]; then
+    # A daemon that just forked may not be listening yet: wait a little.
+    for _ in $(seq 20); do [[ -s "$STATE/sock/ports" ]] && break; sleep 0.2; done
+    sleep 0.4
+    if [[ -s "$STATE/sock/ports" ]]; then
+        info "its ports (in the firmware -> here):"
+        while read -r p a; do info "    $p -> $a"; done <"$STATE/sock/ports"
+    fi
+fi
+if [[ ${#left[@]} -gt 0 ]]; then
+    info "still running in the background (it forked off, as daemons do):"
+    printf '    %s\n' "${left[@]}" >&2
+    info "stop with: re-emu --stop '$ROOTFS_NAMED'"
+fi
+if [[ $rc -gt 128 && $rc -lt 160 ]]; then
+    sig="$(kill -l $((rc - 128)) 2>/dev/null || echo $((rc - 128)))"
+    case "$sig" in
+        SEGV) what="crashed (SIGSEGV, a bad memory access)" ;;
+        BUS)  what="crashed (SIGBUS, a misaligned or bad memory access)"
+              if [[ $FIXUA -eq 0 && ( "$QARCH" == mips || "$QARCH" == mipsel ) ]]; then
+                  info "MIPS routers fix misaligned accesses in the kernel; QEMU doesn't: try --fix-unaligned"
+              fi ;;
+        ILL)  what="crashed (SIGILL, an instruction this CPU model lacks: try --cpu)" ;;
+        ABRT) what="aborted (SIGABRT)" ;;
+        INT|TERM|HUP|KILL) what="was stopped (SIG$sig)" ;;
+        *)    what="was killed by SIG$sig" ;;
+    esac
+    info "$BIN_GUEST $what"
+    case "$sig" in SEGV|BUS|ILL|ABRT)
+        [[ -z "$CRASH_MARK" ]] && info "to see where: re-emu -g 1234 ... and attach gdb; its last system calls: re-emu -s ..."
+        [[ $NVRAM -eq 1 ]] && info "router programs often crash on an NVRAM value they expected: see the list below" ;;
+    esac
+fi
+# The debugger relay: a program that forks into the background (daemon())
+# leaves this run while gdb, following the fork, is still debugging it. So
+# a connected relay stays until gdb disconnects, and with --gdb-exec one still
+# waiting stays while the daemons it may start run; re-emu --stop ends it.
+RELAY_KEPT=0
+if [[ -n "$RELAY" ]] && kill -0 "$RELAY" 2>/dev/null; then
+    if [[ -e "$STATE/sock/gdb.connected" || ( -n "$CHILD_PORT" && ${#left[@]} -gt 0 ) ]]; then
+        RELAY_KEPT=1
+        printf '%s\n' "$RELAY" >"$STATE/sock/gdb-relay.pid"
+        if [[ -e "$STATE/sock/gdb.connected" ]]; then
+            info "gdb is still attached (to what it forked into); its relay stays until gdb disconnects"
+        else
+            info "still waiting for $GDB_EXEC to start, for gdb on 127.0.0.1:$CHILD_PORT; re-emu --stop ends it"
+        fi
+    else
+        kill "$RELAY" 2>/dev/null || true
+    fi
+fi
+if [[ -n "$RELAY" && $RELAY_KEPT -eq 0 ]]; then
+    if [[ -n "$CHILD_PORT" ]]; then
+        rm -f "$STATE/sock/gdb-exec.sock" "$STATE/sock/gdb-exec.claim"
+    else
+        rm -f "$STATE/sock/gdb.sock"
+    fi
+    rm -f "$STATE/sock/gdb.connected"
+fi
+if [[ -n "$UA_GDB" ]]; then
+    for _ in $(seq 50); do kill -0 "$UA_GDB" 2>/dev/null || break; sleep 0.1; done
+    kill "$UA_GDB" 2>/dev/null || true
+    if grep -q '^\[unaligned\]' "$STATE/unaligned.log" 2>/dev/null; then
+        grep '^\[unaligned\]' "$STATE/unaligned.log" | grep -v 'attached:' | sed 's/^\[unaligned\] /[re-emu] unaligned: /' >&2
+    else
+        info "unaligned: gdb didn't attach; its output is in ${STATE/#$HOME/\~}/unaligned.log"
+    fi
+    rm -f "$STATE/sock/unaligned.sock"
+fi
+if [[ -n "${LOADED_MARK:-}" && $CONTAIN -eq 1 && $PRELOAD -eq 1 ]]; then
+    # Ended before the watcher looked (or it waited for a debugger).
+    if [[ -n "$WATCH" ]] && kill "$WATCH" 2>/dev/null; then
+        [[ -e "$LOADED_MARK" ]] || preload_missing
+    elif [[ -n "$PORT" && ! -e "$LOADED_MARK" ]]; then
+        preload_missing
+    fi
+    rm -f "$LOADED_MARK"
+fi
+
+# Crash reports the programs wrote this run (the firmware can write in that
+# folder, so only plain files are named, and nothing in them is run).
+if [[ -n "$CRASH_MARK" ]]; then
+    mapfile -t crashes < <(find "$STATE/crash" -maxdepth 1 -type f -name 'crash-*.txt' -newer "$CRASH_MARK" 2>/dev/null | sort)
+    for c in "${crashes[@]}"; do info "crash report saved: ${c/#$HOME/\~}"; done
+    rm -f "$CRASH_MARK"
+fi
+if [[ $LOADED -eq 1 && -s "$STATE/loaded.jsonl" ]]; then
+    python3 -I - "$STATE/loaded.jsonl" "${REAL_LIBC:-}" <<'PY' >&2
+import json, os, sys
+standin = sys.argv[2]               # stand-in mode: re-emu's library is mounted there
+objs, progs = {}, 0
+for line in open(sys.argv[1], encoding="latin-1"):
+    try:
+        r = json.loads(line)
+    except ValueError:
+        continue
+    progs += 1
+    for o in r.get("objects", []):
+        objs.setdefault(o, set()).add(os.path.basename(r.get("exe", "?")))
+print("[re-emu] loaded, by the %d program(s) that reported at exit (--loaded; .re-emu/loaded.jsonl):" % progs)
+for o in sorted(objs):
+    who = sorted(objs[o])
+    note = " (re-emu's library, in its place)" if standin and o == standin else \
+           " (the firmware's libc)" if o == "/.re-emu/libc.real" else ""
+    print("[re-emu]   %-40s %s%s" % (o, ", ".join(who[:4]) + (" +%d more" % (len(who) - 4) if len(who) > 4 else ""), note))
+PY
+fi
+if [[ -n "$DIFF_BEFORE" ]]; then
+    diff_report
+    rm -f "$DIFF_BEFORE" "$DIFF_MARK"
+fi
+# --snapshot NAME: this run's /tmp, /var and /etc/config, as they are now,
+# for --from-snapshot NAME to start from.
+if [[ -n "$SNAP_SAVE" && $CONTAIN -eq 1 ]]; then
+    dest="$STATE/snapshots/$SNAP_SAVE"
+    rm -rf "$dest.tmp" && mkdir -p "$dest.tmp"
+    saved=()
+    while IFS=$'\t' read -r label dir; do
+        t="${label#/}"; t="${t//\//-}"                     # /etc/config -> etc-config
+        copy_tree "$dir" "$dest.tmp/$t" && saved+=("$label ($(find "$dest.tmp/$t" -type f | wc -l) files)")
+    done < <(diff_dirs)
+    rm -rf "$dest" && mv "$dest.tmp" "$dest"
+    info "snapshot $SNAP_SAVE saved: ${saved[*]:-nothing} (.re-emu/snapshots/$SNAP_SAVE)"
+    info "  start from it with: re-emu --from-snapshot $SNAP_SAVE '$ROOTFS_NAMED' <program>"
+    [[ ${#left[@]} -gt 0 ]] && info "  (files only: the daemons it started aren't in it, and keep running on their own /tmp)"
+elif [[ -n "$SNAP_SAVE" ]]; then
+    info "--snapshot: only contained runs have a /tmp and /var of re-emu's to save"
+fi
+if [[ $NVRAM -eq 1 && -s "$STATE/nvram.missing" ]]; then
+    mapfile -t missing < <(awk 'NF && !seen[$0]++' "$STATE/nvram.missing")
+    # Remembered across runs: re-emu --nvram-defaults searches the firmware
+    # for files holding these keys (FirmAE's inferDefault idea).
+    { cat "$STATE/nvram.missing"; cat "$STATE/nvram.asked" 2>/dev/null || true; } \
+        | sort -u >"$STATE/nvram.asked.tmp" && mv "$STATE/nvram.asked.tmp" "$STATE/nvram.asked"
+    info "the program asked for ${#missing[@]} NVRAM key(s) that neither the firmware's"
+    info "defaults nor $NVRAM_FILE have:"
+    printf '    %s\n' "${missing[@]}" >&2
+    info "add plausible values there, or let re-emu search the firmware for a file"
+    info "holding them: re-emu --nvram-defaults '$ROOTFS_NAMED'"
+fi
+exit "$rc"

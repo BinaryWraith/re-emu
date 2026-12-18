@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Fetches the cross-compilers tests/test_cross.py builds its test programs
+with: Bootlin's musl toolchains, the ones gdbserver-up builds gdbserver with
+(same release, same pinned checksums: they are read from bin/gdbserver-up).
+
+    tests/get-toolchains                 mipsel mips arm aarch64
+    tests/get-toolchains mipsel arm      only those
+
+About 100 MB each to download, 400-500 MB unpacked, into
+$RE_EMU_TEST_TOOLCHAINS, or else ~/.cache/re-emu-tests/toolchains. Nothing
+is run from a tarball whose checksum doesn't match.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT = ["mipsel", "mips", "arm", "aarch64"]
+
+
+def gdbserver_up():
+    path = os.path.join(os.path.dirname(HERE), "bin", "gdbserver-up")
+    loader = importlib.machinery.SourceFileLoader("gdbserver_up", path)
+    spec = importlib.util.spec_from_loader("gdbserver_up", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def store():
+    return os.environ.get("RE_EMU_TEST_TOOLCHAINS") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "re-emu-tests", "toolchains")
+
+
+def main():
+    g = gdbserver_up()
+    cpus = sys.argv[1:] or DEFAULT
+    if any(c.startswith("-") for c in cpus):
+        print(__doc__)
+        return 2
+    for c in cpus:
+        if c not in g.CPUS:
+            sys.exit("get-toolchains: no toolchain for '%s' (known: %s)" % (c, ", ".join(g.CPUS)))
+    top = store()
+    os.makedirs(top, exist_ok=True)
+    for cpu in cpus:
+        tc = g.CPUS[cpu][0]
+        name = "%s--%s" % (tc, g.BOOTLIN_RELEASE)
+        dest = os.path.join(top, cpu)
+        if os.path.isdir(dest):
+            print("%s: already there (%s)" % (cpu, dest))
+            continue
+        tar = os.path.join(top, name + ".tar.xz")
+        if not os.path.exists(tar) or g.sha256(tar) != g.BOOTLIN_SHA256[tc]:
+            g.fetch("%s/%s/tarballs/%s.tar.xz" % (g.BOOTLIN, tc, name), tar)
+        if g.sha256(tar) != g.BOOTLIN_SHA256[tc]:
+            os.unlink(tar)
+            sys.exit("get-toolchains: %s doesn't match its known checksum: not unpacked" % name)
+        tmp = dest + ".unpacking"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        subprocess.run(["tar", "-xJf", tar, "-C", tmp, "--strip-components=1"], check=True)
+        os.rename(tmp, dest)                # whole or not at all
+        os.unlink(tar)
+        print("%s: %s" % (cpu, dest))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

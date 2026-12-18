@@ -1,0 +1,727 @@
+#!/usr/bin/env python3
+# re-tools-wrapper: gdbserver-up - put gdbserver on an embedded device and start it
+"""gdbserver-up - put a static gdbserver on an embedded Linux device and start it.
+
+  gdbserver-up [options] <device> <program> [args...]   start a program under gdbserver
+  gdbserver-up [options] <device> --attach <pid|name>   attach to a running process
+  gdbserver-up <device> --stop                          stop gdbserver on the device
+  gdbserver-up --build <cpu>                            just build gdbserver for a CPU
+  gdbserver-up --list                                   CPUs it can build for, and which are built
+
+<device> is how you reach a shell on it:
+  root@192.168.1.1            SSH (also ssh:root@192.168.1.1:2222)
+  serial:/dev/ttyUSB0         a serial console, 115200 baud (serial:/dev/ttyUSB0:57600)
+  tcp:192.168.1.1:23          a plain shell on a TCP port (a bind shell, not telnet)
+
+Options:
+  -p, --port PORT    port gdbserver listens on (default 2345)
+  --ip ADDRESS       the device's IP address, for the gdb command printed at
+                     the end (by default: the SSH/TCP host, or over serial
+                     the address the device reports)
+  --rootfs DIR       the extracted firmware: the printed gdb command loads the
+                     program and libraries from it, so gdb has their symbols
+  --cpu CPU          skip detecting the device's CPU (see --list)
+  --dir DIR          where gdbserver goes on the device (default /tmp)
+  --ssh 'OPTIONS'    extra ssh options, e.g. -i key, or for routers' old
+                     Dropbear: -o HostKeyAlgorithms=+ssh-rsa
+                     -o PubkeyAcceptedAlgorithms=+ssh-rsa
+
+It works out the device's CPU (uname, plus the byte order and word size of
+/bin/sh), builds a static gdbserver for that CPU the first time it's needed
+(GNU's signed gdb source, Bootlin's musl toolchain; about a minute and a
+~100 MB download, then cached in ~/.re-tools/gdbserver/), uploads it - over a
+serial console or raw shell it's typed in as base64 when the device has
+base64, else as printf escapes - checks it arrived intact, starts it, and
+prints the gdb command to connect.
+"""
+import argparse
+import base64
+import gzip
+import hashlib
+import os
+import re
+import select
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import tty
+import urllib.request
+
+RE_ROOT = os.environ.get("RE_ROOT", os.path.expanduser("~/.re-tools"))
+STORE = os.path.join(RE_ROOT, "gdbserver")
+
+GDB_VERSION = "17.2"
+GDB_URL = f"https://ftp.gnu.org/gnu/gdb/gdb-{GDB_VERSION}.tar.xz"
+# Checked against GNU's release signature (key F40ADB902B24264AA42E50BF92EDB04BFF325CF3).
+GDB_SHA256 = "1c036c0d72e4b3d1fb5c94c88632add6f9d76f4d7c4d2ea793c12a9f19a3228c"
+BOOTLIN = "https://toolchains.bootlin.com/downloads/releases/toolchains"
+BOOTLIN_RELEASE = "musl--stable-2026.08-1"
+
+# cpu name -> (Bootlin toolchain, description). musl static binaries run on
+# old kernels too (2.6.x), which routers still ship.
+CPUS = {
+    "mipsel":  ("mips32el",       "MIPS32, little-endian (most routers)"),
+    "mips":    ("mips32",         "MIPS32, big-endian"),
+    "arm":     ("armv5-eabi",     "ARM, little-endian, ARMv5 and later (soft-float; runs on hard-float systems too)"),
+    "armeb":   ("armebv7-eabihf", "ARM, big-endian, ARMv7"),
+    "aarch64": ("aarch64",        "ARM 64-bit"),
+    "ppc":     ("powerpc-e300c3", "PowerPC 32-bit"),
+    "i686":    ("x86-i686",       "x86 32-bit"),
+    "x86_64":  ("x86-64",         "x86 64-bit"),
+    "riscv64": ("riscv64-lp64d",  "RISC-V 64-bit"),
+}
+# SHA-256 of each toolchain's tarball at BOOTLIN_RELEASE, as Bootlin published
+# them (its .sha256 files, read 2026-12-11). Kept here, not fetched with the
+# tarball: a checksum from the server the tarball comes from only catches a
+# damaged download, not a replaced one. A new BOOTLIN_RELEASE needs new ones.
+BOOTLIN_SHA256 = {
+    "mips32el":       "e8517d51ba86699d5efaac62fc50fd9267dbdbc8b2cd3eb5b658db3582286778",
+    "mips32":         "0190387211125195f71b8397d02ccaaa15c6eb4ecbb94533d8a904065c0cc410",
+    "armv5-eabi":     "a7db571eaa0f1ba2eea9a3932e8ad64bfaf33bfb7e7b96dd09702fe3ecedcf1a",
+    "armebv7-eabihf": "434cb1a53429b70035250a7fdd4f5d20cdc349a07a143485409460002a3f7ae5",
+    "aarch64":        "b388c480a48e8e9f9b99e3d14e69219c4d61e5a2424a82faecb88a015b781a60",
+    "powerpc-e300c3": "65f2bdf7b1557bae9fa929d03546e511b1699cb8287d6776ed59da57299ca747",
+    "x86-i686":       "72f5e80c6d5b47eac20d63634b56d49600600230bbb33c621f83250a9d6b3cb4",
+    "x86-64":         "78d3a4683d6ac47b5ee73bd5bce210b55eb93dff1b137c61298af97eb0d2b5a6",
+    "riscv64-lp64d":  "747286a6aec5def762a68491a884195a3a415352c76f70140e36eac48c77b73c",
+}
+
+
+def say(msg):
+    print(f"[gdbserver-up] {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    print(f"gdbserver-up: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Building gdbserver
+# ---------------------------------------------------------------------------
+def cached(cpu):
+    return os.path.join(STORE, f"gdbserver-{GDB_VERSION}-{cpu}")
+
+
+def fetch(url, dest):
+    say(f"downloading {url.rsplit('/', 1)[-1]}")
+    tmp = f"{dest}.{os.getpid()}.part"      # its own: two first builds may run at once
+    with urllib.request.urlopen(url, timeout=60) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f, 1 << 20)
+    os.replace(tmp, dest)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def build(cpu):
+    if cpu not in CPUS:
+        die(f"can't build for '{cpu}'. Known CPUs: {', '.join(CPUS)}")
+    out = cached(cpu)
+    if os.path.exists(out):
+        return out
+    for tool in ("make", "cc", "tar"):
+        if not shutil.which(tool):
+            die(f"'{tool}' is needed to build gdbserver (sudo apt install build-essential)")
+    tc_name = f"{CPUS[cpu][0]}--{BOOTLIN_RELEASE}"
+    say(f"first use for {cpu}: building gdbserver {GDB_VERSION} (about a minute, ~100 MB download)")
+    os.makedirs(STORE, exist_ok=True)
+    # Build folders of runs that were killed outright (a day old: not one
+    # that is building now), and their half-fetched downloads.
+    for n in os.listdir(STORE):
+        p = os.path.join(STORE, n)
+        try:
+            if (n.startswith("gdbserver-build-") or n.endswith(".part")) and time.time() - os.lstat(p).st_mtime > 86400:
+                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) and not os.path.islink(p) else os.unlink(p)
+        except OSError:
+            pass
+    work = tempfile.mkdtemp(prefix="gdbserver-build-", dir=STORE)
+    try:
+        src_tar = os.path.join(STORE, f"gdb-{GDB_VERSION}.tar.xz")
+        if not os.path.exists(src_tar) or sha256(src_tar) != GDB_SHA256:
+            fetch(GDB_URL, src_tar)
+            if sha256(src_tar) != GDB_SHA256:
+                os.unlink(src_tar)
+                die(f"gdb-{GDB_VERSION}.tar.xz doesn't match its known checksum - not building")
+
+        tc_tar = os.path.join(work, tc_name + ".tar.xz")
+        fetch(f"{BOOTLIN}/{CPUS[cpu][0]}/tarballs/{tc_name}.tar.xz", tc_tar)
+        if sha256(tc_tar) != BOOTLIN_SHA256.get(CPUS[cpu][0]):
+            die(f"{tc_name} doesn't match its known checksum - not building")
+
+        say("unpacking")
+        for t in (src_tar, tc_tar):
+            subprocess.run(["tar", "-xf", t, "-C", work], check=True)
+        os.unlink(tc_tar)
+        tc_bin = os.path.join(work, tc_name, "bin")
+        # ...-buildroot-linux-musl-gcc, and on ARM ...-musleabi-gcc / ...-musleabihf-gcc
+        gcc = sorted(n for n in os.listdir(tc_bin) if re.fullmatch(r".+-buildroot-linux-musl\w*-gcc", n))
+        if not gcc:
+            die(f"no compiler found in {tc_name}")
+        host = gcc[0][: -len("-gcc")]
+
+        say(f"building for {host}")
+        bdir = os.path.join(work, "build")
+        os.makedirs(bdir)
+        env = dict(os.environ, PATH=tc_bin + os.pathsep + os.environ["PATH"])
+        log = os.path.join(work, "build.log")
+        configure = [
+            os.path.join(work, f"gdb-{GDB_VERSION}", "configure"),
+            f"--host={host}", f"--target={host}",
+            "--enable-gdbserver", "--disable-gdb", "--disable-sim", "--disable-gprofng",
+            "--disable-ld", "--disable-gas", "--disable-binutils", "--disable-gold",
+            "--disable-gprof", "--disable-readline", "--disable-libdecnumber",
+            "--disable-nls", "--disable-werror", "--disable-inprocess-agent",
+            "--without-zstd", "--without-xxhash",
+            "CFLAGS=-Os", "CXXFLAGS=-Os", "LDFLAGS=-static -s",
+        ]
+        with open(log, "w") as lf:
+            for cmd in (configure, ["make", f"-j{os.cpu_count() or 2}", "all-gdbserver"]):
+                if subprocess.call(cmd, cwd=bdir, env=env, stdout=lf, stderr=subprocess.STDOUT) != 0:
+                    keep = os.path.join(STORE, f"build-{cpu}.log")
+                    shutil.copy(log, keep)
+                    die(f"the build failed; the log is in {keep}")
+        os.makedirs(STORE, exist_ok=True)
+        shutil.copy(os.path.join(bdir, "gdbserver", "gdbserver"), out + ".part")
+        os.chmod(out + ".part", 0o755)
+        os.replace(out + ".part", out)
+        say(f"built {out} ({os.path.getsize(out) // 1024} KB)")
+        return out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Talking to the device
+# ---------------------------------------------------------------------------
+class SSH:
+    """Commands over ssh, sharing one connection (one password prompt)."""
+
+    def __init__(self, spec, extra=""):
+        m = re.fullmatch(r"(?:ssh:)?(?:([^@]+)@)?([^:]+)(?::(\d+))?", spec)
+        if not m:
+            die(f"can't read '{spec}' as user@host[:port]")
+        user, self.host, port = m.groups()
+        dest = f"{user}@{self.host}" if user else self.host
+        # In a folder of its own, which only you can enter: ssh would use
+        # whatever socket already sat at a guessable name in /tmp.
+        self.ctl_dir = tempfile.mkdtemp(prefix="gdbserver-up-ssh-")
+        self.ctl = os.path.join(self.ctl_dir, "ctl")
+        self.base = ["ssh", *shlex.split(extra), "-o", "ControlMaster=auto",
+                     "-o", f"ControlPath={self.ctl}", "-o", "ControlPersist=60"]
+        if port:
+            self.base += ["-p", port]
+        self.base.append(dest)
+
+    def run(self, cmd, stdin=None, check=False, timeout=None):
+        try:
+            p = subprocess.run(self.base + [cmd], input=stdin, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=timeout,
+                               stdin=None if stdin is not None else subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            die(f"{self.host} didn't answer within {timeout} seconds")
+        err = p.stderr.decode(errors="replace").strip()
+        # 255 is ssh's own "couldn't connect", but a command on the device can
+        # end with it too: ssh's failures say so on stderr.
+        if p.returncode == 255 and (not p.stdout or re.search(
+                r"^(ssh:|kex_|Connection |Permission denied|Host key|Unable to negotiate|no matching |"
+                r"Received disconnect|Too many authentication)|[Cc]onnection (refused|timed out|reset|closed)",
+                err, re.M)):
+            hint = ""
+            if re.search(r"no matching (host key type|key exchange)|no mutual signature", err):
+                # Dropbear before 2020 (most routers) only offers SHA-1 RSA,
+                # which current OpenSSH refuses unless asked.
+                hint = ("\nAn old SSH server (most routers' Dropbear) - allow its older keys with:\n"
+                        "    --ssh '-o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedAlgorithms=+ssh-rsa'")
+            die(f"ssh couldn't connect:\n{err}{hint}")
+        out = p.stdout.decode(errors="replace").replace("\r", "")
+        if check and p.returncode != 0:
+            die(f"'{cmd}' failed on the device:\n{out}")
+        return p.returncode, out
+
+    def has(self, tool):
+        return self.run(f"command -v {tool} >/dev/null 2>&1 || type {tool} >/dev/null 2>&1")[0] == 0
+
+    def upload(self, local, remote):
+        with open(local, "rb") as f:
+            data = f.read()
+        say(f"uploading {len(data) // 1024} KB over ssh")
+        rc, out = self.run(f"cat > {shlex.quote(remote)}", stdin=data)
+        if rc != 0:
+            die(f"upload failed:\n{out}")
+
+    def close(self):
+        subprocess.run(self.base[:-1] + ["-O", "exit", self.base[-1]],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(self.ctl_dir, ignore_errors=True)
+
+
+class Console:
+    """A shell on a byte stream: a serial port or a raw TCP shell. Commands are
+    typed in, and the end of each is found by an echoed marker with $?."""
+
+    def __init__(self, spec):
+        self.n = 0
+        self.buf = b""
+        self.host = None
+        if spec.startswith("serial:"):
+            m = re.fullmatch(r"serial:([^:]+)(?::(\d+))?", spec)
+            if not m:
+                die("use serial:/dev/ttyUSB0 or serial:/dev/ttyUSB0:BAUD")
+            path, baud = m.group(1), int(m.group(2) or 115200)
+            speed = getattr(termios, f"B{baud}", None)
+            if speed is None:
+                die(f"unsupported baud rate {baud}")
+            # Non-blocking: an adapter with no carrier line would hang the
+            # open itself, before CLOCAL can say to ignore it.
+            try:
+                self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+            except PermissionError:
+                die(f"no permission to open {path}: add yourself to dialout "
+                    "(sudo usermod -aG dialout $USER), then log out and in")
+            except OSError as e:
+                die(f"can't open {path}: {e.strerror}")
+            try:
+                tty.setraw(self.fd)
+                a = termios.tcgetattr(self.fd)
+                a[4] = a[5] = speed
+                a[2] |= termios.CLOCAL | termios.CREAD
+                termios.tcsetattr(self.fd, termios.TCSANOW, a)
+            except termios.error as e:
+                die(f"{path} isn't a serial port re-emu can set up: {e.args[-1]}")
+            self.sock = None
+        elif spec.startswith("tcp:"):
+            m = re.fullmatch(r"tcp:([^:]+):(\d+)", spec)
+            if not m:
+                die("use tcp:HOST:PORT")
+            self.host = m.group(1)
+            try:
+                self.sock = socket.create_connection((m.group(1), int(m.group(2))), timeout=10)
+            except OSError as e:
+                die(f"can't connect to {m.group(1)}:{m.group(2)}: {e.strerror or e}")
+            self.sock.setblocking(False)
+            self.fd = self.sock.fileno()
+        else:
+            die(f"don't know how to reach '{spec}'")
+        # Wake the console, stop it echoing our typing back, and sync.
+        self.write(b"\n")
+        time.sleep(0.5)
+        self.drain()
+        # Talk to a plain, non-interactive shell fed through cat rather than
+        # the console's own: interactive shells (busybox's especially) echo,
+        # wrap and redraw long typed lines, which garbles command output.
+        # close() leaves it again, so the console is as it was.
+        self.inner = False
+        sync = "stty -echo 2>/dev/null"
+        try:
+            try:
+                self.run(sync, timeout=5, fatal=False)
+            except TimeoutError:
+                # Something half-typed (or a program) is holding the console:
+                # Ctrl-C once, as you would by hand, then try again.
+                say("no shell prompt answering; sending Ctrl-C to the console")
+                self.write(b"\x03\n")
+                time.sleep(1)
+                self.drain()
+                self.run(sync, timeout=10)
+            self.write(b"sh -c 'cat | sh 2>&1'\n")
+            self.inner = True
+            time.sleep(0.5)
+            self.drain()
+            self.run("true", timeout=10)
+        except BaseException:
+            # Giving up part-way: echo back on (and out of the plain shell,
+            # if it got that far), so the console is as it was.
+            try:
+                if not self.inner:
+                    self.write(b"stty echo 2>/dev/null\n")
+                self.close()
+            except BaseException:
+                pass
+            raise
+
+    def write(self, data):
+        view = memoryview(data)
+        while view:
+            _, ready, _ = select.select([], [self.fd], [], 5)
+            if not ready:
+                raise OSError("the device isn't taking input")
+            n = os.write(self.fd, view) if self.sock is None else self.sock.send(view)
+            view = view[n:]
+
+    def read_some(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return b""
+        try:
+            data = os.read(self.fd, 65536) if self.sock is None else self.sock.recv(65536)
+        except BlockingIOError:
+            return b""
+        if not data and self.sock is not None:
+            die("the device closed the connection")
+        return data
+
+    def drain(self):
+        while self.read_some(0.2):
+            pass
+        self.buf = b""
+
+    def run(self, cmd, timeout=30, check=False, fatal=True):
+        self.n += 1
+        tag = f"GSU{self.n}x"
+        # The marker is split by quotes, so the typed (echoed) command can
+        # never match it - only the shell's output can.
+        # On its own line, so a heredoc in cmd still ends cleanly.
+        self.write(f"{cmd}\necho \"{tag}\"\"$?\"'X'\n".encode())
+        pat = re.compile(rf"{tag}(\d+)X".encode())
+        end = time.time() + timeout
+        while True:
+            m = pat.search(self.buf)
+            if m:
+                out = self.buf[: m.start()]
+                self.buf = self.buf[m.end():]
+                text = out.decode(errors="replace").replace("\r", "")
+                # Drop our own typing if the console echoed it (busybox's
+                # line editor echoes even after stty -echo), prompt and all.
+                sent = [l.strip() for l in cmd.split("\n") if l.strip()]
+                text = "\n".join(
+                    l for l in text.split("\n")
+                    if tag not in l and not any(l.strip().endswith(x) for x in sent)
+                ).strip("\n")
+                rc = int(m.group(1))
+                if check and rc != 0:
+                    die(f"'{short(cmd)}' failed on the device:\n{text}")
+                return rc, text
+            if time.time() > end:
+                if not fatal:
+                    raise TimeoutError
+                die(f"no answer from the device to: {short(cmd)}")
+            self.buf += self.read_some(min(1.0, max(0.05, end - time.time())))
+
+    def has(self, tool):
+        return self.run(f"command -v {tool} >/dev/null 2>&1 || type {tool} >/dev/null 2>&1")[0] == 0
+
+    def upload(self, local, remote):
+        with open(local, "rb") as f:
+            data = f.read()
+        q = shlex.quote(remote)
+        gz = self.has("gunzip") or self.has("gzip")
+        unzip = "gunzip" if self.has("gunzip") else "gzip -d"
+        payload = gzip.compress(data, 9) if gz else data
+        if self.has("base64") and self.run("echo QQ== | base64 -d")[1].strip() == "A":
+            say(f"uploading {len(payload) // 1024} KB as base64" + (" (gzipped)" if gz else ""))
+            enc = base64.encodebytes(payload).decode().split("\n")
+            enc = [l for l in enc if l]
+            self.run(f"rm -f {q}.b64 {q}", check=True)
+            # Batches of lines into a heredoc; waiting for each batch to be
+            # written keeps a slow serial line from overflowing.
+            batch = 64
+            for i in range(0, len(enc), batch):
+                chunk = "\n".join(enc[i:i + batch])
+                self.run(f"cat >> {q}.b64 <<'GSUEOF'\n{chunk}\nGSUEOF", timeout=120, check=True)
+                progress(i + batch, len(enc))
+            if sys.stderr.isatty():
+                print(file=sys.stderr)
+            dec = f"base64 -d {q}.b64" + (f" | {unzip}" if gz else "")
+            self.run(f"{dec} > {q} && rm -f {q}.b64", timeout=120, check=True)
+        else:
+            say(f"no base64 on the device: uploading {len(payload) // 1024} KB as printf "
+                "lines (slower)" + (" (gzipped)" if gz else ""))
+            target = f"{q}.gz" if gz else q
+            self.run(f"rm -f {target} {q}", check=True)
+            # Printable bytes as themselves, the rest as 3-digit octal escapes,
+            # in lines short enough for any shell: busybox's line editor keeps
+            # only ~1 KB of a typed line and silently drops the rest.
+            i = 0
+            while i < len(payload):
+                esc = []
+                size = 0
+                while i < len(payload) and size < 360:
+                    b = payload[i]
+                    # (a "-" first would be read as an option by dash's and bash's printf)
+                    if 32 <= b < 127 and b not in (39, 92, 37) and not (b == 45 and not esc):    # ' \ %
+                        esc.append(chr(b)); size += 1
+                    else:
+                        esc.append(f"\\{b:03o}"); size += 4
+                    i += 1
+                self.run(f"printf '{''.join(esc)}' >> {target}", timeout=60, check=True)
+                progress(i, len(payload))
+            if sys.stderr.isatty():
+                print(file=sys.stderr)
+            if gz:
+                self.run(f"{unzip} -c {target} > {q} && rm -f {target}", timeout=120, check=True)
+
+    def close(self):
+        if self.inner:
+            # Leave the plain shell (exit), end cat (Ctrl-D), echo back on.
+            try:
+                self.write(b"exit\n")
+                time.sleep(0.3)
+                self.write(b"\x04")
+                time.sleep(0.3)
+                self.write(b"stty echo 2>/dev/null\n")
+                time.sleep(0.3)
+            except OSError:
+                pass
+        if self.sock is not None:
+            self.sock.close()
+        else:
+            os.close(self.fd)
+
+
+def short(cmd):
+    cmd = cmd.replace("\n", " ")
+    return cmd if len(cmd) <= 100 else cmd[:97] + "..."
+
+
+def progress(done, total):
+    if not sys.stderr.isatty():
+        return
+    done = min(done, total)
+    print(f"\r[gdbserver-up]   {100 * done // max(total, 1):3d}%", end="", file=sys.stderr, flush=True)
+
+
+def connect(spec, ssh_opts=""):
+    if spec.startswith(("serial:", "tcp:")):
+        return Console(spec)
+    return SSH(spec, ssh_opts)
+
+
+# ---------------------------------------------------------------------------
+# The device's CPU
+# ---------------------------------------------------------------------------
+def detect_cpu(dev):
+    _, machine = dev.run("uname -m", check=True)
+    machine = machine.strip().splitlines()[-1] if machine.strip() else ""
+    # Byte order and word size of the userland (it can differ from the
+    # kernel: 32-bit programs on a 64-bit kernel).
+    probe = ("f=/bin/sh; [ -e /bin/busybox ] && f=/bin/busybox; "
+             "c=$(dd if=$f bs=1 skip=4 count=1 2>/dev/null); "
+             "d=$(dd if=$f bs=1 skip=5 count=1 2>/dev/null); "
+             "one=$(printf '\\001'); two=$(printf '\\002'); "
+             "case \"$c\" in \"$one\") echo C32 ;; \"$two\") echo C64 ;; *) echo C-unknown ;; esac; "
+             "case \"$d\" in \"$one\") echo LE ;; \"$two\") echo BE ;; *) echo E-unknown ;; esac")
+    _, out = dev.run(probe)
+    said = {l.strip() for l in out.splitlines()}     # whole lines: not an echo of the command
+    if not said & {"C32", "C64"} or not said & {"LE", "BE"}:
+        die(f"couldn't read the word size and byte order of the device's programs (machine: {machine}; "
+            f"no dd there, or /bin/sh isn't readable?). Say which CPU: --cpu {'|'.join(CPUS)}")
+    bits = 32 if "C32" in said else 64
+    le = "LE" in said
+    say(f"device: {machine}, {bits}-bit {'little' if le else 'big'}-endian userland")
+    m = machine.lower()
+    if m.startswith("mips"):
+        if bits == 64:
+            die("64-bit MIPS userland (n64) isn't covered; use --cpu if you know better")
+        return "mipsel" if le else "mips"
+    if m.startswith(("aarch64", "arm64")):
+        if bits == 64:
+            return "aarch64"
+        return "arm" if le else "armeb"
+    if m.startswith("arm"):
+        return "arm" if le else "armeb"
+    if m in ("x86_64", "amd64"):
+        return "x86_64" if bits == 64 else "i686"
+    if re.fullmatch(r"i[3-6]86", m):
+        return "i686"
+    if m.startswith("ppc") or m.startswith("powerpc"):
+        if bits == 64:
+            die("64-bit PowerPC userland isn't covered")
+        return "ppc"
+    if m.startswith("riscv64"):
+        return "riscv64"
+    die(f"don't know which gdbserver suits '{machine}'. Pick one with --cpu (see --list)")
+
+
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--build")
+    ap.add_argument("--stop", action="store_true")
+    ap.add_argument("--attach")
+    ap.add_argument("-p", "--port", type=int, default=2345)
+    ap.add_argument("--ip")
+    ap.add_argument("--rootfs")
+    ap.add_argument("--cpu")
+    ap.add_argument("--dir", default="/tmp")
+    ap.add_argument("--ssh", default="")
+    ap.add_argument("device", nargs="?")
+    ap.add_argument("program", nargs=argparse.REMAINDER)
+    a = ap.parse_args()
+    # Options may also come after the device (gdbserver-up root@host --stop);
+    # the program to debug starts at the first word that isn't one of ours.
+    takes_value = {"-p": "port", "--port": "port", "--ip": "ip", "--rootfs": "rootfs",
+                   "--cpu": "cpu", "--dir": "dir", "--attach": "attach", "--ssh": "ssh"}
+    rest = list(a.program)
+    while rest and rest[0].startswith("-"):
+        opt = rest.pop(0)
+        if opt == "--":
+            break
+        if opt == "--stop":
+            a.stop = True
+        elif opt in takes_value:
+            if not rest:
+                die(f"{opt} needs a value")
+            val = rest.pop(0)
+            if takes_value[opt] == "port" and not val.isdigit():
+                die(f"{opt} {val}: a port number")
+            setattr(a, takes_value[opt], int(val) if takes_value[opt] == "port" else val)
+        else:
+            die(f"unknown option {opt} (gdbserver-up --help)")
+    a.program = rest
+
+    if a.help:
+        print(__doc__)
+        return
+    if a.list:
+        for cpu, (_, desc) in CPUS.items():
+            mark = "built" if os.path.exists(cached(cpu)) else "     "
+            print(f"  {cpu:8} {mark}  {desc}")
+        return
+    if a.build:
+        print(build(a.build))
+        return
+    if not a.device:
+        print(__doc__)
+        sys.exit(2)
+    if not a.stop and not a.attach and not a.program:
+        die("say what to debug: a program on the device, or --attach PID|NAME")
+
+    remote = f"{a.dir.rstrip('/')}/gdbserver"
+    dev = connect(a.device, a.ssh)
+    try:
+        if a.stop:
+            rc, _ = dev.run("killall gdbserver 2>/dev/null || pkill gdbserver 2>/dev/null")
+            if rc == 0:
+                say("stopped gdbserver on the device")
+            else:
+                say("no gdbserver was running on the device (or it has neither killall nor pkill)")
+            return
+
+        cpu = a.cpu or detect_cpu(dev)
+        local = build(cpu)
+        want = sha256(local)
+
+        # Upload unless an identical copy is already there.
+        have_sum = dev.has("sha256sum")
+        same = False
+        if have_sum:
+            _, out = dev.run(f"sha256sum {shlex.quote(remote)} 2>/dev/null")
+            same = out.split()[:1] == [want]
+        if same:
+            say(f"gdbserver ({cpu}) is already on the device at {remote}")
+        else:
+            dev.run(f"killall gdbserver 2>/dev/null; mkdir -p {shlex.quote(a.dir)}")
+            dev.upload(local, remote)
+            # Check it arrived intact.
+            if have_sum:
+                _, out = dev.run(f"sha256sum {shlex.quote(remote)}")
+                if out.split()[:1] != [want]:
+                    die("the upload arrived damaged (checksum differs) - try again")
+            else:
+                _, out = dev.run(f"wc -c < {shlex.quote(remote)}")
+                if out.strip() != str(os.path.getsize(local)):
+                    die(f"the upload arrived damaged (size {out.strip()}, expected {os.path.getsize(local)})")
+            dev.run(f"chmod 755 {shlex.quote(remote)}", check=True)
+            say(f"uploaded gdbserver ({cpu}) to {remote}, checked")
+
+        rc, ver = dev.run(f"{shlex.quote(remote)} --version 2>&1 | head -1")
+        if "gdbserver" not in ver.lower():
+            die(f"gdbserver won't run on the device:\n{ver}\n"
+                f"(wrong CPU? check with --cpu; or {a.dir} is mounted noexec: try --dir)")
+
+        # Start it, detached from this shell, logging to a file.
+        log = shlex.quote(f"{a.dir.rstrip('/')}/gdbserver.log")
+        if a.attach:
+            pid = a.attach
+            if not pid.isdigit():
+                _, out = dev.run(f"pidof {shlex.quote(pid)} 2>/dev/null")
+                pids = [p for p in out.split() if p.isdigit()]
+                if not pids:
+                    # No pidof: the processes the kernel has under that name
+                    # (the 2nd field of /proc/PID/stat, at most 15 characters).
+                    # Not "ps | grep": that takes "tail -f httpd.log" for httpd.
+                    comm = shlex.quote("(" + os.path.basename(pid)[:15] + ")")
+                    _, out = dev.run(
+                        "for d in /proc/[0-9]*; do "
+                        "read -r p n rest 2>/dev/null <$d/stat || continue; "
+                        f"[ \"$n\" = {comm} ] && echo \"P$p\"; done; true")
+                    pids = [l.strip()[1:] for l in out.splitlines() if re.fullmatch(r"P\d+", l.strip())]
+                if not pids:
+                    die(f"no process named {a.attach} on the device")
+                if len(pids) > 1:
+                    say(f"several processes named {a.attach} ({' '.join(pids)}); attaching to {pids[0]}")
+                pid = pids[0]
+            what = f"--attach :{a.port} {pid}"
+        else:
+            what = f":{a.port} " + " ".join(shlex.quote(x) for x in a.program)
+        nohup = "nohup " if dev.has("nohup") else ""
+        dev.run(f"rm -f {log}; ( {nohup}{shlex.quote(remote)} {what} </dev/null >{log} 2>&1 & )")
+        for _ in range(20):
+            time.sleep(0.5)
+            _, out = dev.run(f"cat {log} 2>/dev/null")
+            if "Listening on port" in out:
+                break
+            if re.search(r"(Cannot|error|failed|No such|denied)", out, re.I):
+                die(f"gdbserver didn't start:\n{out}")
+        else:
+            die(f"gdbserver hasn't said it's listening yet; its log ({log}):\n{out}")
+        say(f"gdbserver is listening on port {a.port}" + (f", attached to PID {pid}" if a.attach else ""))
+
+        ip = a.ip or getattr(dev, "host", None)
+        if not ip:
+            # Over a serial console: ask the device for its own addresses.
+            _, out = dev.run("ip -4 -o addr show 2>/dev/null || ifconfig 2>/dev/null")
+            addrs = [x for x in re.findall(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)", out)
+                     if not x.startswith("127.")]
+            if addrs:
+                ip = addrs[0]
+                if len(addrs) > 1:
+                    say(f"the device has several addresses ({', '.join(addrs)}); "
+                        "use whichever this machine can reach")
+            else:
+                ip = "<device-ip>"
+        gdb = "gdb-pwndbg" if shutil.which("gdb-pwndbg") else "gdb-multiarch"
+        ex = []
+        if a.rootfs:
+            root = os.path.abspath(a.rootfs)
+            ex.append(f"-ex {shlex.quote('set sysroot ' + root)}")
+            if not a.attach and a.program and a.program[0].startswith("/"):
+                # gdb splits "file"'s argument at spaces unless it is quoted
+                prog = root + a.program[0]
+                if re.search(r"""[\s"'\\]""", prog):
+                    prog = '"' + prog.replace("\\", "\\\\").replace('"', '\\"') + '"'
+                ex.append(f"-ex {shlex.quote('file ' + prog)}")
+        ex.append(f"-ex {shlex.quote(f'target remote {ip}:{a.port}')}")
+        say("connect with:")
+        print(f"    {gdb} " + " ".join(ex))
+        if ip == "<device-ip>":
+            say("(put the device's IP address in, or pass --ip)")
+    finally:
+        dev.close()
+
+
+if __name__ == "__main__":
+    # A closed terminal or a kill ends it the way Ctrl-C does: the build
+    # folder removed, the console left as it was.
+    import signal
+    for _s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(_s, lambda n, _f: sys.exit(128 + n))
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except OSError as e:                    # the device or the port went away mid-way
+        die(f"{e.strerror or e}" + (f": {e.filename}" if e.filename else ""))

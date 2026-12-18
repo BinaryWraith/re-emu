@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runs re-emu's tests (tests/, with pytest). No firmware and no installation
+# needed: they use this checkout, a scratch root filesystem made from this
+# machine's static busybox, and a preload library built for this machine.
+#
+#   ./run-tests              everything (a few minutes: the launcher tests
+#                            start real runs)
+#   ./run-tests --quick      without the launcher tests (seconds)
+#   ./run-tests -k expose    pytest's own options work: tests by name ...
+#   tests/get-toolchains     once: the cross-compilers tests/test_cross.py
+#                            builds its MIPS and ARM test programs with
+#   RE_EMU_TEST_FIRMWARE=DIR ./run-tests
+#                            also on every extracted root filesystem under
+#                            DIR, whatever its CPU (on copies: see
+#                            tests/test_firmware.py)
+#
+# Needs python3-pytest; for all of it also clang, lld, bubblewrap, a static
+# busybox and qemu-user (static). Tests whose tools are missing are skipped,
+# and say what they needed (-rs lists them).
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+python3 -c 'import pytest' 2>/dev/null || { echo "run-tests: needs pytest (sudo apt install python3-pytest)" >&2; exit 2; }
+args=()
+for a in "$@"; do
+    if [[ "$a" == --quick ]]; then args+=(--ignore=tests/test_launcher.py); else args+=("$a"); fi
+done
+exec python3 -m pytest tests -q -rs -p no:cacheprovider "${args[@]}"

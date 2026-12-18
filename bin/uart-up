@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+# re-tools-wrapper: uart-up - open a device's serial console at the right speed, logged
+"""uart-up - find a device's serial console speed and open it, logging everything.
+
+  uart-up                       the USB serial adapter that's plugged in
+  uart-up /dev/ttyUSB0          a particular adapter
+  uart-up /dev/ttyUSB0 115200   a known speed (skip detection)
+  uart-up --list                show the serial adapters plugged in
+
+Options:
+  --detect         only find the speed, print it, and stop
+  --listen-only    never type anything while detecting (see below)
+  --wait SECONDS   how long to keep trying (default 30): start uart-up, then
+                   power the device on, and it catches the boot messages
+  --reset LINE     restart the device through the adapter's DTR or RTS line
+                   instead of power-cycling it by hand. Only for boards that
+                   wire that line to their reset pin:
+                     rts   ESP8266 / ESP32 boards (RTS drives EN; DTR, which
+                           drives GPIO0, is kept off so it boots normally)
+                     dtr   Arduino-style boards, or DTR wired to RESET
+  --log DIR        where session logs go (default ~/uart-logs)
+
+Detection listens at each common speed in turn (115200 first, then 57600,
+38400, 19200, 9600, the fast ones some SoCs use, 74880 for an ESP8266's boot
+ROM and 250000 for 3D printers) and picks the one where what arrives reads
+as text. If a second speed read almost as well, it says so. A device that's
+already booted and quiet says nothing, so after a silent round it presses
+Enter at each speed to get a prompt back. Pressing Enter during U-Boot's
+"Hit any key to stop autoboot" countdown stops the boot at the U-Boot prompt;
+--listen-only never types.
+
+Then it opens picocom at that speed with the whole session logged to
+~/uart-logs/<adapter>-<date>.log. Leave picocom with Ctrl-A then Ctrl-X.
+"""
+import argparse
+import errno
+import fcntl
+import glob
+import grp
+import os
+import platform
+import select
+import shutil
+import struct
+import sys
+import termios
+import time
+import tty
+
+# 74880: an ESP8266's boot ROM. 250000: 3D printers (Marlin). Neither has a
+# termios constant, so they're set with termios2 (custom_speed below).
+SPEEDS = [115200, 57600, 38400, 19200, 9600, 230400, 460800, 921600, 1500000,
+          74880, 250000]
+
+# Linux's termios2 takes the speed as a number (BOTHER) rather than one of
+# the fixed Bxxx constants. The struct and ioctl numbers below are the
+# asm-generic ones x86 and Arm use; other CPUs lay them out differently, so
+# there only the standard speeds are tried.
+_T2 = struct.Struct("=4IB19s2I")            # iflag oflag cflag lflag line cc[19] ispeed ospeed
+_TCGETS2 = (2 << 30) | (_T2.size << 16) | (ord("T") << 8) | 0x2A
+_TCSETS2 = (1 << 30) | (_T2.size << 16) | (ord("T") << 8) | 0x2B
+_CBAUD, _BOTHER, _IBSHIFT = 0o010017, 0o010000, 16
+CUSTOM_SPEEDS = sys.platform == "linux" and platform.machine() in (
+    "x86_64", "i386", "i686", "aarch64", "armv7l", "armv6l", "riscv64")
+
+# The line pulsed by --reset, and the picocom option that keeps it off
+# afterwards: opening a serial port turns DTR and RTS on, which on a board
+# wired straight to its reset pin would hold it in reset.
+RESET_LINES = {"rts": "--lower-rts", "dtr": "--lower-dtr"}
+
+
+def say(msg):
+    print(f"[uart-up] {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    print(f"uart-up: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def adapters():
+    """(device, description) for each USB serial adapter."""
+    seen, out = set(), []
+    for link in sorted(glob.glob("/dev/serial/by-id/*")):
+        dev = os.path.realpath(link)
+        seen.add(dev)
+        out.append((dev, os.path.basename(link).removeprefix("usb-")))
+    for dev in sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*")):
+        if dev not in seen:
+            out.append((dev, ""))
+    return out
+
+
+def check_access(dev):
+    if os.access(dev, os.R_OK | os.W_OK):
+        return
+    try:
+        gname = grp.getgrgid(os.stat(dev).st_gid).gr_name
+    except (KeyError, OSError):
+        gname = "dialout"
+    try:
+        member = os.environ.get("USER", "") in grp.getgrnam(gname).gr_mem
+    except KeyError:                        # no such group on this system
+        member = False
+    if member:
+        die(f"no access to {dev} yet: you're in '{gname}', but this login session started "
+            f"before you were added. Log out and back in (or run: newgrp {gname}).")
+    die(f"no access to {dev}: add yourself to '{gname}' (sudo usermod -aG {gname} $USER), "
+        "then log out and back in.")
+
+
+def textiness(data):
+    """How much a sample looks like console text: 0 (noise) to 1."""
+    printable = sum(1 for b in data if 32 <= b < 127 or b in (9, 10, 13))
+    if len(data) < 12:
+        # A bare prompt is all a quiet, booted device answers Enter with:
+        # "# ", "/ # ", "=> ", "U-Boot> ", "login: ". Every byte printable and
+        # a prompt's last character: noise at a wrong speed rarely manages
+        # both. Scored below real text, so a longer sample at another speed
+        # still wins.
+        end = data.rstrip(b"\r\n\t ")[-1:]
+        return 0.5 if len(data) >= 3 and printable == len(data) and end in (b"#", b"$", b">", b":") else 0.0
+    # Letters, digits and spaces: a kernel log line can be mostly numbers.
+    wordy = sum(1 for b in data if 65 <= b <= 90 or 97 <= b <= 122 or 48 <= b <= 57 or b == 32)
+    ratio = printable / len(data)
+    if ratio < 0.85 or wordy < 0.5 * printable:
+        return 0.0
+    return ratio
+
+
+def open_port(dev):
+    try:
+        fd = os.open(dev, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno == errno.EBUSY:
+            die(f"{dev} is busy: is picocom or minicom already open on it?")
+        die(f"can't open {dev}: {e.strerror}")
+    try:
+        tty.setraw(fd)
+    except termios.error:
+        os.close(fd)
+        die(f"{dev} isn't a serial port")
+    a = termios.tcgetattr(fd)
+    a[2] |= termios.CLOCAL | termios.CREAD
+    a[2] &= ~termios.CRTSCTS
+    termios.tcsetattr(fd, termios.TCSANOW, a)
+    return fd
+
+
+def can_set(speed):
+    return hasattr(termios, f"B{speed}") or CUSTOM_SPEEDS
+
+
+def custom_speed(fd, speed):
+    buf = bytearray(_T2.size)
+    fcntl.ioctl(fd, _TCGETS2, buf)
+    f = list(_T2.unpack(buf))
+    # Output speed BOTHER, input speed "same as output" (CIBAUD 0).
+    f[2] = (f[2] & ~(_CBAUD | _CBAUD << _IBSHIFT)) | _BOTHER
+    f[6] = f[7] = speed
+    fcntl.ioctl(fd, _TCSETS2, _T2.pack(*f))
+
+
+def set_speed(fd, speed):
+    b = getattr(termios, f"B{speed}", None)
+    if b is None:
+        custom_speed(fd, speed)
+    else:
+        a = termios.tcgetattr(fd)
+        a[4] = a[5] = b
+        termios.tcsetattr(fd, termios.TCSANOW, a)
+    termios.tcflush(fd, termios.TCIOFLUSH)
+
+
+def pulse_reset(fd, line):
+    """Restart the device through DTR or RTS. "On" drives the pin low."""
+    def turn(bits, on):
+        fcntl.ioctl(fd, termios.TIOCMBIS if on else termios.TIOCMBIC, struct.pack("i", bits))
+    dtr, rts = termios.TIOCM_DTR, termios.TIOCM_RTS
+    try:
+        if line == "rts":
+            # esptool's reset: EN low for 100 ms with GPIO0 high (DTR off),
+            # so the chip boots its program, not its download mode.
+            turn(dtr, False)
+            turn(rts, True)
+            time.sleep(0.1)
+            turn(rts, False)
+        else:
+            # Off, on, off: a falling edge for boards that couple DTR to
+            # RESET through a capacitor (Arduino), and 100 ms low for those
+            # wired straight to it. Opening the port had already turned it on.
+            turn(dtr, False)
+            time.sleep(0.05)
+            turn(dtr, True)
+            time.sleep(0.1)
+            turn(dtr, False)
+    except OSError as e:
+        die(f"can't set {line.upper()} on this adapter: {e.strerror}")
+    say(f"pulsed {line.upper()} to restart the device")
+
+
+def listen(fd, seconds):
+    data, end = b"", time.time() + seconds
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], max(0.0, end - time.time()))
+        if r:
+            try:
+                data += os.read(fd, 4096)
+            except BlockingIOError:
+                pass
+    return data
+
+
+def close_second(scores, winner):
+    """Another speed that read nearly as well as the winner, or None. Text at
+    the wrong speed is rare, so two speeds both reading as text means the
+    pick is a guess between them."""
+    others = [(sc, s) for s, sc in scores.items() if s != winner and sc > 0]
+    if not others:
+        return None
+    sc, s = max(others)
+    return s if sc >= scores[winner] - 0.15 else None
+
+
+def detect(dev, wait, listen_only, reset=None):
+    fd = open_port(dev)
+    speeds = [s for s in SPEEDS if can_set(s)]
+    end = time.time() + wait
+    rounds = 0
+    heard_noise = False
+    quiet = False                           # was the whole round before silent?
+    if reset:
+        say(f"listening on {dev} for up to {wait}s")
+        set_speed(fd, speeds[0])
+        pulse_reset(fd, reset)
+    else:
+        say(f"listening on {dev} for up to {wait}s; power the device on (or reset it) now")
+    try:
+        while time.time() < end:
+            rounds += 1
+            best = (0.0, None, b"")
+            scores = {}
+            heard = False
+            for s in list(speeds):
+                try:
+                    set_speed(fd, s)
+                except OSError:                 # the adapter can't do this one
+                    speeds.remove(s)
+                    continue
+                data = listen(fd, 0.6)
+                # Only after a round with nothing at any speed: a gap in a
+                # boot loader's countdown isn't a quiet console, and Enter
+                # there stops the boot.
+                if not data and quiet and not listen_only:
+                    try:
+                        os.write(fd, b"\r")      # wake a quiet console
+                    except OSError as e:
+                        die(f"can't write to {dev}: {e.strerror} (was the adapter unplugged?)")
+                    data = listen(fd, 0.8)
+                if data:
+                    heard = True
+                    score = textiness(data)
+                    scores[s] = score
+                    if score == 0:
+                        heard_noise = True
+                    if score > best[0]:
+                        best = (score, s, data)
+                if time.time() > end:
+                    break
+            quiet = not heard
+            if best[1]:
+                sample = best[2].decode("ascii", "replace").replace("\r", "")
+                lines = [l.strip() for l in sample.split("\n") if l.strip()]
+                say(f"found it: {best[1]} baud" + (f' ("{lines[-1][:60]}")' if lines else ""))
+                close = close_second(scores, best[1])
+                if close:
+                    say(f"but it read almost as well at {close} baud. If the console shows "
+                        f"garbage, leave and run: uart-up {dev} {close}")
+                return best[1]
+    finally:
+        os.close(fd)
+    if heard_noise:
+        die("the device sends something, but it isn't text at any common speed. Check GND is "
+            "connected, try --wait while power-cycling it, or give a speed by hand "
+            "(uart-up DEVICE 74880 for an ESP8266's boot ROM).")
+    die("nothing heard at any speed. Check: the adapter's RX goes to the device's TX (and TX "
+        "to RX), GND is connected, the adapter is set to the device's voltage (usually 3.3 V, "
+        "not 5 V), and the device is powered. Running uart-up, then powering the device on, "
+        "catches its boot messages.")
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("-h", "--help", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--detect", action="store_true")
+    ap.add_argument("--listen-only", action="store_true")
+    ap.add_argument("--wait", type=float, default=30)
+    ap.add_argument("--reset", choices=sorted(RESET_LINES))
+    ap.add_argument("--log", default=os.path.expanduser("~/uart-logs"))
+    ap.add_argument("device", nargs="?")
+    ap.add_argument("speed", nargs="?", type=int)
+    a = ap.parse_args()
+    if a.help:
+        print(__doc__)
+        return
+
+    found = adapters()
+    if a.list:
+        if not found:
+            print("no USB serial adapters plugged in")
+        for dev, desc in found:
+            print(f"  {dev:14} {desc}")
+        return
+
+    dev = a.device
+    if not dev:
+        if not found:
+            die("no USB serial adapter plugged in (looked for /dev/ttyUSB* and /dev/ttyACM*)")
+        if len(found) > 1:
+            die("several serial adapters plugged in; name one:\n" +
+                "\n".join(f"  {d:14} {desc}" for d, desc in found))
+        dev = found[0][0]
+        say(f"adapter: {dev}" + (f" ({found[0][1]})" if found[0][1] else ""))
+    if not os.path.exists(dev):
+        die(f"{dev} doesn't exist (uart-up --list)")
+    check_access(dev)
+
+    speed = a.speed
+    if speed:
+        if not can_set(speed):
+            say(f"{speed} isn't a standard speed; picocom will try it anyway")
+    else:
+        speed = detect(dev, a.wait, a.listen_only, a.reset)
+    if a.detect:
+        print(speed)
+        return
+
+    if not shutil.which("picocom"):
+        die(f"picocom not found (sudo apt install picocom). The speed is {speed} baud.")
+    os.makedirs(a.log, exist_ok=True)
+    name = os.path.basename(os.path.realpath(dev))
+    log = os.path.join(a.log, f"{name}-{time.strftime('%Y%m%d-%H%M%S')}.log")
+    cmd = ["picocom", "-b", str(speed), "--logfile", log]
+    if a.reset:
+        cmd.append(RESET_LINES[a.reset])
+        if a.speed:
+            # Restart it now, and keep the port open through to picocom: the
+            # first boot messages wait in the port's buffer instead of being
+            # lost while picocom starts.
+            fd = open_port(dev)
+            try:
+                if can_set(speed):              # otherwise picocom sets it
+                    set_speed(fd, speed)
+            except OSError as e:
+                die(f"this adapter can't do {speed} baud: {e.strerror}")
+            pulse_reset(fd, a.reset)
+            os.set_inheritable(fd, True)
+    say(f"opening {dev} at {speed} baud; logging to {log}")
+    say("leave with Ctrl-A then Ctrl-X")
+    os.execvp("picocom", cmd + [dev])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# re-tools-wrapper: flash-dump - read a SPI flash chip with flashrom, twice, and compare
+#
+#   flash-dump [options]            dump the chip on the clip to dump-<chip>-<date>.bin
+#   flash-dump --probe              only identify the chip
+#
+#   -o FILE          where to save the dump
+#   -p PROGRAMMER    flashrom programmer (default: worked out from what's
+#                    plugged in - CH341A, CH347, FT2232H/FT4232H/FT232H, Dediprog)
+#   -c CHIP          chip name, when flashrom finds several that match
+#                    (flashrom -L lists them); by default the first match
+#   -n READS         how many reads to compare (default 2)
+#
+# Reading only: flash-dump never erases or writes the chip.
+#
+# A clip on a chip that's still soldered to the board is the usual way to get
+# firmware, and the usual way to get a bad dump: a pin with poor contact, or
+# the board's own CPU waking up on the clip's power and talking to the chip at
+# the same time, reads back garbage without any error. So it reads the chip
+# twice (or -n times) and only keeps the dump if every read is identical, and
+# warns if the whole chip reads as blank (all 0xFF or all 0x00).
+set -euo pipefail
+
+die()  { printf 'flash-dump: %s\n' "$*" >&2; exit 1; }
+info() { printf '[flash-dump] %s\n' "$*" >&2; }
+usage() { sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+OUT="" PROG="" CHIP="" READS=2 PROBE=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -o) OUT="${2:?-o needs a file}"; shift 2 ;;
+        -p) PROG="${2:?-p needs a programmer}"; shift 2 ;;
+        -c) CHIP="${2:?-c needs a chip name}"; shift 2 ;;
+        -n) READS="${2:?-n needs a number}"; shift 2 ;;
+        --probe) PROBE=1; shift ;;
+        -h|--help) usage 0 ;;
+        *) die "unknown option $1 (flash-dump --help)" ;;
+    esac
+done
+[[ "$READS" =~ ^[0-9]+$ && "$READS" -ge 2 ]] || die "-n needs 2 or more reads"
+[[ -n "$OUT" && -e "$OUT" ]] && die "$OUT already exists"
+command -v flashrom >/dev/null 2>&1 || die "flashrom not found: sudo apt install flashrom (or install-re-tools.sh --only hardware)"
+
+# -- Programmer: from the USB IDs of what's plugged in ------------------------
+if [[ -z "$PROG" ]]; then
+    found=()
+    for d in /sys/bus/usb/devices/*; do
+        [[ -r "$d/idVendor" ]] || continue
+        case "$(cat "$d/idVendor"):$(cat "$d/idProduct")" in
+            1a86:5512) found+=("ch341a_spi") ;;
+            1a86:55db|1a86:55de) found+=("ch347_spi") ;;
+            0403:6010) found+=("ft2232_spi:type=2232H") ;;
+            0403:6011) found+=("ft2232_spi:type=4232H") ;;
+            0403:6014) found+=("ft2232_spi:type=232H") ;;
+            0483:dada) found+=("dediprog") ;;
+        esac
+    done
+    mapfile -t found < <(printf '%s\n' "${found[@]}" | awk 'NF && !s[$0]++')
+    if [[ ${#found[@]} -eq 0 ]]; then
+        msg="no SPI programmer found (looked for CH341A, CH347, FT2232H/FT4232H/FT232H, Dediprog)."
+        compgen -G "/dev/spidev*" >/dev/null && msg+=" This machine has SPI pins: -p linux_spi:dev=$(compgen -G '/dev/spidev*' | head -1),spispeed=4000"
+        die "$msg Pass one with -p (flashrom --help lists them)"
+    elif [[ ${#found[@]} -gt 1 ]]; then
+        die "several programmers plugged in (${found[*]}); pick one with -p"
+    fi
+    PROG="${found[0]}"
+fi
+info "programmer: $PROG"
+
+FR=(flashrom -p "$PROG")
+[[ -n "$CHIP" ]] && FR+=(-c "$CHIP")
+
+# -- Identify the chip --------------------------------------------------------
+set +e
+probe="$("${FR[@]}" 2>&1)"
+set -e
+mapfile -t chips < <(sed -n 's/^Found \(.*\) flash chip "\([^"]*\)" (\([0-9]*\) kB.*/\2|\1|\3/p' <<<"$probe")
+if [[ ${#chips[@]} -eq 0 ]]; then
+    if grep -qiE "couldn't open|permission|access denied|initialization failed" <<<"$probe"; then
+        die "flashrom can't open the $PROG programmer. If it's plugged in, your user needs
+    access: flashrom's udev rules give it to the 'plugdev' group (id -nG shows
+    your groups). Unplug and replug it after installing flashrom. Its output:
+$(sed 's/^/    /' <<<"$probe" | tail -4)"
+    fi
+    grep -q "Unknown chip" <<<"$probe" && die "flashrom doesn't know chip '$CHIP' (flashrom -L | grep -i ${CHIP:0:6})"
+    die "no flash chip answered. Check the clip: pin 1 (the dot on the chip) to the
+    clip's red wire, all eight pins touching, and 3.3 V, not 5 V. On a board it
+    may help to hold the board's CPU in reset, or to lift the chip's VCC pin.
+    flashrom said:
+$(sed 's/^/    /' <<<"$probe" | tail -4)"
+fi
+IFS='|' read -r NAME VENDOR KB <<<"${chips[0]}"
+if [[ ${#chips[@]} -gt 1 && -z "$CHIP" ]]; then
+    others="$(printf '%s\n' "${chips[@]:1}" | cut -d'|' -f1 | paste -sd, - | sed 's/,/, /g')"
+    info "several chip definitions match; using \"$NAME\" (others: $others). For reading they're the same chip; pass -c to choose."
+    FR+=(-c "$NAME")
+fi
+if [[ $KB -ge 1024 ]]; then SIZE="$((KB / 1024)) MB"; else SIZE="$KB kB"; fi
+info "chip: $VENDOR $NAME, $SIZE"
+[[ $PROBE -eq 1 ]] && exit 0
+
+# -- Read it N times -----------------------------------------------------------
+[[ -n "$OUT" ]] || OUT="dump-$(tr -c 'A-Za-z0-9._-' '_' <<<"$NAME" | sed 's/_*$//')-$(date +%Y%m%d-%H%M%S).bin"
+for f in "$OUT" "$OUT.sha256" "$OUT.txt"; do
+    [[ -e "$f" ]] && die "$f already exists"
+done
+WORK="$(mktemp -d "$(dirname "$OUT")/.flash-dump.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+sums=()
+for i in $(seq "$READS"); do
+    info "read $i of $READS (this takes a while: a CH341A reads about 1 MB in 10-30 s)"
+    set +e
+    log="$("${FR[@]}" -r "$WORK/read$i.bin" 2>&1)"
+    rc=$?
+    set -e
+    if [[ $rc -ne 0 ]]; then
+        die "read $i failed:
+$(sed 's/^/    /' <<<"$log" | tail -4)"
+    fi
+    sums+=("$(sha256sum "$WORK/read$i.bin" | cut -d' ' -f1)")
+done
+
+distinct="$(printf '%s\n' "${sums[@]}" | sort -u | wc -l)"
+if [[ "$distinct" -ne 1 ]]; then
+    keep="$(dirname "$OUT")/flash-dump-mismatch-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$keep"
+    for i in $(seq "$READS"); do mv "$WORK/read$i.bin" "$keep/"; done
+    info "the reads DIFFER - this dump can't be trusted:"
+    for i in $(seq "$READS"); do printf '    read %d  %s\n' "$i" "${sums[$((i - 1))]:0:16}" >&2; done
+    # Each later read against the first (cmp -l: one "OFFSET BYTE BYTE" line
+    # per differing byte, offsets from 1, in any locale).
+    if command -v cmp >/dev/null; then
+        for i in $(seq 2 "$READS"); do
+            [[ "${sums[$((i - 1))]}" == "${sums[0]}" ]] && continue
+            { read -r n first || true; } < <(cmp -l "$keep/read1.bin" "$keep/read$i.bin" 2>/dev/null \
+                | awk 'NR == 1 { f = $1 } END { print NR, f }')
+            if [[ -n "${first:-}" ]]; then
+                printf '    reads 1 and %d: %s byte(s) differ, the first at offset 0x%x\n' "$i" "$n" "$((first - 1))" >&2
+            else
+                printf '    reads 1 and %d differ in length\n' "$i" >&2
+            fi
+        done
+    fi
+    die "kept every read in $keep/. Reseat the clip and try again. On a board,
+    the board's CPU may be using the chip too: hold it in reset, or power the
+    board instead of the clip. An FT2232H can also read slower: -p ft2232_spi:type=2232H,divisor=8"
+fi
+# (not over a file that appeared under that name while the chip was read)
+mv -n "$WORK/read1.bin" "$OUT"
+if [[ -e "$WORK/read1.bin" ]]; then
+    was="$OUT" OUT="$OUT.$$"
+    mv "$WORK/read1.bin" "$OUT"
+    info "$was appeared while the chip was being read: this dump is $OUT instead"
+fi
+
+# -- Sanity: a blank or stuck chip reads back identical every time too --------
+# (with tr: nothing left once every 0xFF, or every 0x00, is taken out)
+blank=""
+if [[ -s "$OUT" ]]; then
+    if [[ "$(tr -d '\377' <"$OUT" | head -c 1 | wc -c)" -eq 0 ]]; then blank=ff
+    elif [[ "$(tr -d '\000' <"$OUT" | head -c 1 | wc -c)" -eq 0 ]]; then blank=00
+    fi
+fi
+SUM="${sums[0]}"
+printf '%s  %s\n' "$SUM" "$(basename "$OUT")" >"$OUT.sha256"
+{
+    echo "chip:       $VENDOR $NAME ($KB kB)"
+    echo "programmer: $PROG"
+    echo "date:       $(date -Iseconds)"
+    echo "reads:      $READS, all identical"
+    echo "sha256:     $SUM"
+} >"$OUT.txt"
+info "saved $OUT ($READS identical reads), with $OUT.sha256 and $OUT.txt"
+if [[ -n "$blank" ]]; then
+    info "WARNING: the whole chip reads as 0x$blank. Either it really is blank, or the"
+    info "clip isn't making contact (data line floating). Reseat it and dump again."
+    exit 2
+fi
+info "next: unblob $OUT   (or binwalk $OUT)"
